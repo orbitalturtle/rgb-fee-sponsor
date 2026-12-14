@@ -1,0 +1,120 @@
+//! A minimal Bitcoin Core JSON-RPC client: the calls the Fee Sponsor needs.
+
+use std::time::Duration;
+
+use base64::Engine;
+use rgb_lib::bitcoin::{Amount, OutPoint, Transaction, Txid, consensus::encode::serialize_hex};
+use serde_json::{Value, json};
+
+use crate::Error;
+
+/// How long to wait for a reply, so that a stuck node cannot block the loop forever. Long, since
+/// `scantxoutset` reads the whole UTXO set.
+const TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A Bitcoin Core node, on 29+ for TRUC, P2A and ephemeral dust relay. It needs `-txindex`, to
+/// look up the packages once they are confirmed.
+pub struct BitcoindRpc {
+    url: String,
+    auth: String,
+}
+
+/// An unspent output as the node reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxOutInfo {
+    pub value: Amount,
+    /// 0 while in the mempool
+    pub confirmations: u64,
+}
+
+impl BitcoindRpc {
+    pub fn new(url: &str, user: &str, password: &str) -> Self {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        Self {
+            url: url.to_string(),
+            auth: format!("Basic {token}"),
+        }
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        let body =
+            json!({"jsonrpc": "1.0", "id": "fee-sponsor", "method": method, "params": params});
+        let res = match ureq::post(&self.url)
+            .timeout(TIMEOUT)
+            .set("Authorization", &self.auth)
+            .send_json(body)
+        {
+            Ok(res) => res,
+            // bitcoind answers RPC errors with an HTTP error status and a JSON body
+            Err(ureq::Error::Status(_, res)) => res,
+            Err(e) => return Err(Error::Rpc(format!("{method}: {e}"))),
+        };
+        let mut reply: Value = res
+            .into_json()
+            .map_err(|e| Error::Rpc(format!("{method}: {e}")))?;
+        if !reply["error"].is_null() {
+            return Err(Error::Rpc(format!("{method}: {}", reply["error"])));
+        }
+        Ok(reply["result"].take())
+    }
+
+    /// The output if it is unspent, counting the mempool.
+    pub fn get_tx_out(&self, outpoint: &OutPoint) -> Result<Option<TxOutInfo>, Error> {
+        let res = self.call(
+            "gettxout",
+            json!([outpoint.txid.to_string(), outpoint.vout, true]),
+        )?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(TxOutInfo {
+            value: btc_to_amount(&res["value"])?,
+            confirmations: res["confirmations"].as_u64().unwrap_or(0),
+        }))
+    }
+
+    /// Submit a parent and its child as one package.
+    pub fn submit_package(&self, parent: &Transaction, child: &Transaction) -> Result<(), Error> {
+        let res = self.call(
+            "submitpackage",
+            json!([[serialize_hex(parent), serialize_hex(child)]]),
+        )?;
+        if res["package_msg"] != "success" {
+            return Err(Error::Rpc(format!("submitpackage: {res}")));
+        }
+        Ok(())
+    }
+
+    /// Confirmations of a TX: `None` if unknown, 0 if in the mempool.
+    pub fn tx_confirmations(&self, txid: &Txid) -> Result<Option<u64>, Error> {
+        match self.call("getrawtransaction", json!([txid.to_string(), true])) {
+            Ok(res) => Ok(Some(res["confirmations"].as_u64().unwrap_or(0))),
+            Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Confirmed unspent outputs paying `address`, from the node's UTXO set.
+    pub fn confirmed_unspents(&self, address: &str) -> Result<Vec<(OutPoint, Amount)>, Error> {
+        let res = self.call(
+            "scantxoutset",
+            json!(["start", [format!("addr({address})")]]),
+        )?;
+        let mut unspents = vec![];
+        for u in res["unspents"].as_array().into_iter().flatten() {
+            let outpoint = format!("{}:{}", u["txid"].as_str().unwrap_or(""), u["vout"]);
+            let outpoint = outpoint
+                .parse()
+                .map_err(|e| Error::Rpc(format!("scantxoutset outpoint: {e}")))?;
+            unspents.push((outpoint, btc_to_amount(&u["amount"])?));
+        }
+        Ok(unspents)
+    }
+}
+
+fn btc_to_amount(v: &Value) -> Result<Amount, Error> {
+    let btc = v
+        .as_f64()
+        .ok_or_else(|| Error::Rpc(format!("not an amount: {v}")))?;
+    Amount::from_btc(btc).map_err(|e| Error::Rpc(e.to_string()))
+}

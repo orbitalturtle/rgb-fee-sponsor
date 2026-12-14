@@ -1,0 +1,19 @@
+[package]
+name = "rgb-fee-sponsor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.0"
+description = "Pays the Bitcoin fee of zero-fee RGB sends, paid back in the asset"
+license = "MIT"
+publish = false
+
+[dependencies]
+# the zero-fee v3 send (RGB-Tools/rgb-lib#136), until upstream releases it
+rgb-lib = { git = "https://github.com/orbitalturtle/rgb-lib", rev = "03f05c1", default-features = false, features = ["electrum"] }
+base64 = "0.22"
+serde_json = "1"
+thiserror = "2"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

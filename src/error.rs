@@ -1,0 +1,18 @@
+/// Errors of the Fee Sponsor.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("rgb-lib: {0}")]
+    Rgb(#[from] rgb_lib::Error),
+    #[error("bitcoind RPC: {0}")]
+    Rpc(String),
+    #[error("no confirmed funding UTXO of at least {0} sats")]
+    NoFunds(u64),
+    #[error("parent of {vsize} vB above the limit of {max} vB")]
+    ParentTooLarge { vsize: u64, max: u64 },
+    #[error("unknown quote {0}")]
+    UnknownQuote(String),
+    #[error("the quote's {0} does not match its invoice")]
+    QuoteMismatch(&'static str),
+    #[error("child: {0}")]
+    Child(String),
+}

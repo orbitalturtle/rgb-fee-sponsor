@@ -1,0 +1,110 @@
+//! The Fee Sponsor's RGB wallet: the only module that calls rgb-lib.
+
+use rgb_lib::{
+    Assignment, ReceiveAmountPolicy, TransferStatus,
+    bitcoin::{Transaction, consensus::encode::deserialize_hex},
+    wallet::{
+        AssetFilter, Online, ReceiveData, RgbWalletOpsOffline, RgbWalletOpsOnline, Transfer,
+        TransferScope, Wallet,
+    },
+};
+
+use crate::{Error, validator::Received};
+
+/// Confirmations the fee allocation needs before it counts as settled.
+const MIN_CONFIRMATIONS: u8 = 1;
+
+pub struct FeeWallet {
+    wallet: Wallet,
+    online: Online,
+    transport_endpoints: Vec<String>,
+}
+
+impl FeeWallet {
+    pub fn new(wallet: Wallet, online: Online, transport_endpoints: Vec<String>) -> Self {
+        Self {
+            wallet,
+            online,
+            transport_endpoints,
+        }
+    }
+
+    /// Accept an asset as payment: import its contract once, so invoices can name it.
+    pub fn accept_asset(&self, contract_path: &str) -> Result<(), Error> {
+        Ok(self
+            .wallet
+            .import_contract(contract_path.to_string(), vec![])?)
+    }
+
+    /// A fresh blinded invoice for at least `amount` of `asset_id`: rgb-lib NACKs less.
+    pub fn invoice(
+        &mut self,
+        asset_id: &str,
+        amount: u64,
+        expiration_timestamp: u64,
+    ) -> Result<ReceiveData, Error> {
+        Ok(self.wallet.blind_receive(
+            Some(self.online),
+            Some(asset_id.to_string()),
+            Assignment::Fungible(amount),
+            ReceiveAmountPolicy::AtLeast,
+            expiration_timestamp,
+            self.transport_endpoints.clone(),
+            MIN_CONFIRMATIONS,
+            None,
+            None,
+        )?)
+    }
+
+    /// Validate new consignments (ACK or NACK them) and move transfers along.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        self.wallet.refresh(self.online, None, vec![], false)?;
+        Ok(())
+    }
+
+    /// The transfer of `asset_id` paying the invoice `recipient_id`: filtering by the asset proves
+    /// it is of the quoted asset.
+    pub fn transfer(&self, asset_id: &str, recipient_id: &str) -> Result<Option<Transfer>, Error> {
+        Ok(self
+            .wallet
+            .list_transfers(AssetFilter::Id(asset_id.to_string()), TransferScope::All)?
+            .into_iter()
+            .find(|t| t.recipient_id.as_deref() == Some(recipient_id)))
+    }
+
+    /// The parent, once every recipient has ACKed and the proxy has released it.
+    pub fn released_parent(&self, recipient_id: &str) -> Result<Option<Transaction>, Error> {
+        let hex = self
+            .wallet
+            .get_received_signed_tx(recipient_id.to_string())?;
+        hex.map(|h| deserialize_hex(&h).map_err(|e| Error::Child(e.to_string())))
+            .transpose()
+    }
+
+    pub fn wallet(&self) -> &Wallet {
+        &self.wallet
+    }
+}
+
+/// What a transfer paid.
+pub fn received(transfer: &Transfer) -> Received {
+    Received {
+        amount: transfer
+            .assignments
+            .iter()
+            .map(|a| match a {
+                Assignment::Fungible(amt) => *amt,
+                _ => 0,
+            })
+            .sum(),
+        txid: transfer.txid.as_ref().and_then(|t| t.parse().ok()),
+    }
+}
+
+pub fn is_failed(transfer: &Transfer) -> bool {
+    transfer.status == TransferStatus::Failed
+}
+
+pub fn is_settled(transfer: &Transfer) -> bool {
+    transfer.status == TransferStatus::Settled
+}

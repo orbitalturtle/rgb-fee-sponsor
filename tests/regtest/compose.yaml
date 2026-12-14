@@ -1,0 +1,20 @@
+# Regtest stack for the integration tests, on ports apart from rgb-lib's own stack.
+name: rgb-fee-sponsor-regtest
+services:
+  bitcoind:
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1
+    command: "-fallbackfee=0.0002 -rpcmaxconnections=1000"
+    ports:
+      - 28443:18443
+  electrs:
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1
+    ports:
+      - 60001:50001
+    depends_on:
+      - bitcoind
+  proxy:
+    image: ghcr.io/rgb-tools/rgb-proxy-server:0.4.0
+    environment:
+      MAX_POW_DIFFICULTY: 0
+    ports:
+      - 3100:3000
