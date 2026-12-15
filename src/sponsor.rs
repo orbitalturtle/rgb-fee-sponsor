@@ -45,8 +45,9 @@ pub struct Quote {
 pub enum TransferState {
     /// waiting for the payment and the released parent
     Quoted,
-    /// rgb-lib failed the transfer before the parent was released: we refused the payment (e.g.
-    /// underpaid, wrong asset, invalid consignment), or it expired waiting for another recipient
+    /// rgb-lib failed the transfer: we refused the payment (e.g. underpaid, wrong asset, invalid
+    /// consignment), or its deadline passed before we submitted the parent, e.g. waiting for
+    /// another recipient
     Failed,
     /// the released parent failed a check: not paid for
     Unpaid(String),
@@ -156,12 +157,11 @@ impl Sponsor {
 
     /// One pass of the loop over every open transfer, to be called repeatedly.
     ///
-    /// Returns the quotes that failed to advance and why: they don't hold up the others, and are
+    /// Returns the quotes that failed to refresh or advance and why: they don't hold up the others, and are
     /// tried again at the next pass.
     pub fn tick(&mut self) -> Result<HashMap<String, Error>, Error> {
-        self.wallet.refresh()?;
+        let mut errors = self.wallet.refresh()?;
         let ids: Vec<String> = self.quotes.keys().cloned().collect();
-        let mut errors = HashMap::new();
         for id in ids {
             match self.advance(&id) {
                 Ok(Some(state)) => self.quotes.get_mut(&id).expect("listed").state = state,

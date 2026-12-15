@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     str::FromStr,
     sync::{
         Arc, Mutex,
@@ -96,6 +96,8 @@ struct Party {
     _dir: TempDir,
     wallet: Wallet,
     online: Online,
+    /// the proxy it sends through
+    proxy: String,
 }
 
 impl Party {
@@ -139,6 +141,7 @@ impl Party {
             _dir: dir,
             wallet,
             online,
+            proxy: PROXY.to_string(),
         };
         party.wait_confirmed_utxos();
         party
@@ -172,7 +175,7 @@ impl Party {
                 0,
                 1,
                 now() + 3600,
-                Some(PROXY.to_string()),
+                Some(self.proxy.clone()),
                 dry_run,
             )
             .unwrap()
@@ -281,6 +284,7 @@ fn world_with_empty_pool(sponsor_node: BitcoindRpc) -> World {
         _dir: fee_dir,
         wallet,
         online,
+        ..
     } = fee_party;
     let mut sponsor = Sponsor::new(
         PRICING,
@@ -656,4 +660,66 @@ fn lost_submit_reply_is_recovered() {
     };
     assert_eq!(parent_txid, txid);
     assert!(in_mempool(&child_txid));
+}
+
+/// The RGB proxy behind a connection that can be cut with the flag.
+fn cuttable_proxy() -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("rpc://{}/json-rpc", listener.local_addr().unwrap());
+    let cut = Arc::new(AtomicBool::new(false));
+    let flag = cut.clone();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            if flag.load(Ordering::SeqCst) {
+                continue;
+            }
+            let proxy = TcpStream::connect("127.0.0.1:3100").unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), proxy.try_clone().unwrap()),
+                (proxy, client),
+            ] {
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (url, cut)
+}
+
+#[test]
+fn refresh_failure_is_reported() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (proxy, cut) = cuttable_proxy();
+    w.sender.proxy = proxy;
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    w.sender.send(
+        &w.asset_id,
+        vec![to_bob, sponsor_recipient(&quote).unwrap()],
+    );
+
+    // we accept the payment, then wait for the parent: the recipient hasn't accepted yet
+    wait_for("payment accepted", || {
+        assert!(w.sponsor.tick().unwrap().is_empty());
+        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
+        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+    });
+
+    cut.store(true, Ordering::SeqCst);
+    let errors = w.sponsor.tick().unwrap();
+    assert!(
+        matches!(errors.get(&quote.quote_id), Some(Error::Rgb(_))),
+        "{errors:?}"
+    );
+
+    // the transfer carries on once the proxy is back
+    cut.store(false, Ordering::SeqCst);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
 }

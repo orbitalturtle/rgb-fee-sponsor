@@ -28,6 +28,12 @@ Still to do for quotes nobody pays:
 - Step 2, deadline handling: expire them (rgb-lib's `fail_transfers`), which also frees their UTXO
   slots. Until then they stay `Quoted`.
 
+Still to do after submitting:
+
+- Step 2, broadcast deadline: if the package confirms only after rgb-lib's deadline, the RGB wallet
+  has already failed the transfer. The Fee Sponsor then paid the Bitcoin fee but its wallet doesn't
+  show the asset, and the quote stays `Confirmed`.
+
 Still to do for the checks on the parent:
 
 - Step 2: an unconfirmed input makes the quote `Unpaid` for good, even if it confirms a moment later.

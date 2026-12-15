@@ -1,5 +1,7 @@
 //! The Fee Sponsor's RGB wallet: the only module that calls rgb-lib.
 
+use std::collections::HashMap;
+
 use rgb_lib::{
     Assignment, ReceiveAmountPolicy, TransferStatus,
     bitcoin::{Transaction, consensus::encode::deserialize_hex},
@@ -57,9 +59,29 @@ impl FeeWallet {
     }
 
     /// Validate new consignments (ACK or NACK them) and move transfers along.
-    pub fn refresh(&mut self) -> Result<(), Error> {
-        self.wallet.refresh(self.online, None, vec![], false)?;
-        Ok(())
+    ///
+    /// Returns the transfers that could not be refreshed, by recipient ID, e.g. because the
+    /// sender's proxy doesn't answer. Our own proxy not answering is not reported: rgb-lib takes it
+    /// as no payment yet.
+    pub fn refresh(&mut self) -> Result<HashMap<String, Error>, Error> {
+        let mut failures: HashMap<i32, rgb_lib::Error> = self
+            .wallet
+            .refresh(self.online, None, vec![], false)?
+            .into_iter()
+            .filter_map(|(idx, refreshed)| Some((idx, refreshed.failure?)))
+            .collect();
+        if failures.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .wallet
+            .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)?
+            .into_iter()
+            .filter_map(|t| {
+                let failure = failures.remove(&t.batch_transfer_idx)?;
+                Some((t.recipient_id?, failure.into()))
+            })
+            .collect())
     }
 
     /// The transfer of `asset_id` paying the invoice `recipient_id`: filtering by the asset proves
