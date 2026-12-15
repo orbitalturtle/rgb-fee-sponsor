@@ -17,6 +17,10 @@ wait_for() {
 
 case "${1:-}" in
     start)
+        if [ -n "$($COMPOSE ps -q)" ]; then
+            echo "already running: stop it first" >&2
+            exit 1
+        fi
         $COMPOSE up -d
         wait_for bitcoind $BCLI getblockchaininfo
         $BCLI createwallet miner >/dev/null
