@@ -36,10 +36,13 @@ impl Pricing {
         self.fee_rate * (parent_vsize + CHILD_VSIZE)
     }
 
-    /// The fee in the asset for a parent of `parent_vsize`, rounded up.
+    /// The fee in the asset for a parent of `parent_vsize`, rounded up. Capped at `u64::MAX`, more
+    /// than anybody can pay, rather than wrapping around to a small fee.
     pub fn asset_fee(&self, parent_vsize: u64) -> u64 {
         let (num, den) = self.units_per_sat;
-        (self.package_sats(parent_vsize) * num).div_ceil(den)
+        let fee = (u128::from(self.package_sats(parent_vsize)) * u128::from(num))
+            .div_ceil(u128::from(den));
+        u64::try_from(fee).unwrap_or(u64::MAX)
     }
 }
 
@@ -57,6 +60,13 @@ mod tests {
         assert_eq!(p.package_sats(200), 720);
         assert_eq!(p.asset_fee(200), 240);
         assert_eq!(p.asset_fee(201), 241);
+
+        // an asset with many decimals
+        let mut p = p;
+        p.units_per_sat = (u64::MAX / 100, 1);
+        assert_eq!(p.asset_fee(200), u64::MAX);
+        p.units_per_sat = (u64::MAX, u64::MAX);
+        assert_eq!(p.asset_fee(200), 720);
     }
 
     #[test]
