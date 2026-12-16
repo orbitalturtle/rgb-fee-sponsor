@@ -70,11 +70,7 @@ pub fn check_parent(
     }
     let mut in_value = Amount::ZERO;
     for (i, input) in inputs.iter().enumerate() {
-        let info = input.ok_or(Reject::InputMissing(i))?;
-        if info.confirmations == 0 {
-            return Err(Reject::InputUnconfirmed(i));
-        }
-        in_value += info.value;
+        in_value += input.ok_or(Reject::InputMissing(i))?.value;
     }
     if inputs.len() != parent.input.len() {
         return Err(Reject::InputMissing(inputs.len()));
@@ -86,9 +82,17 @@ pub fn check_parent(
         .try_fold(Amount::ZERO, |sum, o| sum.checked_add(o.value))
         .ok_or(Reject::InvalidOutputs)?;
     match in_value.checked_sub(out_value) {
-        None => Err(Reject::InvalidOutputs),
-        Some(Amount::ZERO) => Ok(()),
-        Some(fee) => Err(Reject::NonZeroFee(fee.to_sat())),
+        None => return Err(Reject::InvalidOutputs),
+        Some(Amount::ZERO) => {}
+        Some(fee) => return Err(Reject::NonZeroFee(fee.to_sat())),
+    }
+    // last, since it is the only reason that can go away
+    match inputs
+        .iter()
+        .position(|i| i.is_some_and(|info| info.confirmations == 0))
+    {
+        Some(i) => Err(Reject::InputUnconfirmed(i)),
+        None => Ok(()),
     }
 }
 
@@ -193,6 +197,15 @@ mod tests {
         assert_eq!(
             check(&tx, &paid(&tx, 100), &[unconfirmed]),
             Err(Reject::InputUnconfirmed(0))
+        );
+        // a reason that can't go away comes first
+        let unconfirmed_with_fee = Some(TxOutInfo {
+            value: IN + Amount::from_sat(300),
+            confirmations: 0,
+        });
+        assert_eq!(
+            check(&tx, &paid(&tx, 100), &[unconfirmed_with_fee]),
+            Err(Reject::NonZeroFee(300))
         );
         let more = Some(TxOutInfo {
             value: IN + Amount::from_sat(300),

@@ -31,8 +31,6 @@ Still to do after submitting:
 
 Still to do for the checks on the parent:
 
-- Step 2: an unconfirmed input makes the quote `Unpaid` for good, even if it confirms a moment later.
-  Wait for it until the quote expires instead.
 - Step 2: if somebody else broadcasts the parent with a child of their own, the quote also ends as
   `Unpaid`, although the Fee Sponsor gets its asset. Follow the parent instead.
 

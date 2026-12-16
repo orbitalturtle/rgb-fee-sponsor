@@ -592,13 +592,11 @@ fn stuck_quote_does_not_hold_up_others() {
     });
 }
 
-/// The node behind a connection that drops the reply to the first `submitpackage`, setting
-/// the flag.
-fn node_losing_a_reply() -> (BitcoindRpc, Arc<AtomicBool>) {
+/// The node behind a connection that passes each request and reply to `change`, which returns the
+/// reply to give, if any.
+fn node_behind(change: impl Fn(&str, String) -> Option<String> + Send + 'static) -> BitcoindRpc {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let lost = Arc::new(AtomicBool::new(false));
-    let flag = lost.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -621,7 +619,6 @@ fn node_losing_a_reply() -> (BitcoindRpc, Arc<AtomicBool>) {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let is_submit = String::from_utf8_lossy(&body).contains("submitpackage");
             let reply = match ureq::post(BITCOIND)
                 .set("Authorization", &auth)
                 .send_bytes(&body)
@@ -630,10 +627,10 @@ fn node_losing_a_reply() -> (BitcoindRpc, Arc<AtomicBool>) {
                 Err(e) => panic!("{e}"),
             };
             let status = reply.status();
-            let reply = reply.into_string().unwrap();
-            if is_submit && !flag.swap(true, Ordering::SeqCst) {
+            let request = String::from_utf8(body).unwrap();
+            let Some(reply) = change(&request, reply.into_string().unwrap()) else {
                 continue;
-            }
+            };
             write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -642,7 +639,18 @@ fn node_losing_a_reply() -> (BitcoindRpc, Arc<AtomicBool>) {
             .unwrap();
         }
     });
-    (BitcoindRpc::new(&url, "user", "default_password"), lost)
+    BitcoindRpc::new(&url, "user", "default_password")
+}
+
+/// The node, dropping the reply to the first `submitpackage` and setting the flag.
+fn node_losing_a_reply() -> (BitcoindRpc, Arc<AtomicBool>) {
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = lost.clone();
+    let node = node_behind(move |request, reply| {
+        let lose = request.contains("submitpackage") && !flag.swap(true, Ordering::SeqCst);
+        (!lose).then_some(reply)
+    });
+    (node, lost)
 }
 
 #[test]
@@ -804,4 +812,40 @@ fn package_is_not_submitted_too_late() {
         TransferState::Expired
     );
     assert!(!in_mempool(&txid));
+}
+
+#[test]
+fn unconfirmed_input_is_waited_for() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // the node shows the parent's inputs as unconfirmed until the flag is set
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicBool::new(false));
+    let (flag, asked_flag) = (confirmed.clone(), asked.clone());
+    let mut w = world_on(node_behind(move |request, reply| {
+        if !request.contains("gettxout\"") || flag.load(Ordering::SeqCst) {
+            return Some(reply);
+        }
+        asked_flag.store(true, Ordering::SeqCst);
+        let mut reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        reply["result"]["confirmations"] = json!(0);
+        Some(reply.to_string())
+    }));
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let txid = w.sender.send(
+        &w.asset_id,
+        vec![to_bob, sponsor_recipient(&quote).unwrap()],
+    );
+
+    run_until(&mut w, &quote, |s| {
+        assert_eq!(*s, TransferState::Quoted);
+        asked.load(Ordering::SeqCst)
+    });
+    assert!(!in_mempool(&txid));
+    confirmed.store(true, Ordering::SeqCst);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    assert!(in_mempool(&txid));
 }

@@ -18,7 +18,7 @@ use crate::{
     pool::{Coin, Pool},
     pricing::Pricing,
     rpc::BitcoindRpc,
-    validator::check_parent,
+    validator::{Reject, check_parent},
 };
 
 /// How long after a quote the Fee Sponsor may still submit its package. rgb-lib only accepts a
@@ -215,14 +215,17 @@ impl Sponsor {
                     .map(|i| self.bitcoind_rpc.get_tx_out(&i.previous_output))
                     .collect::<Result<Vec<_>, _>>()?;
                 let received = fee_wallet::received(&transfer);
-                if let Err(reject) = check_parent(
+                match check_parent(
                     &parent,
                     quote.fee_amount,
                     quote.max_vsize,
                     &received,
                     &inputs,
                 ) {
-                    return Ok(Some(TransferState::Unpaid(reject.to_string())));
+                    Ok(()) => {}
+                    // may still confirm: check again at the next pass
+                    Err(Reject::InputUnconfirmed(_)) => return Ok(None),
+                    Err(reject) => return Ok(Some(TransferState::Unpaid(reject.to_string()))),
                 }
                 self.fund_and_submit(id, &parent).map(Some)
             }
