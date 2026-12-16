@@ -5,6 +5,8 @@ pub enum Error {
     Rgb(#[from] rgb_lib::Error),
     #[error("bitcoind RPC: {0}")]
     Rpc(String),
+    #[error("package refused: {0}")]
+    Refused(String),
     #[error("no confirmed funding UTXO of at least {0} sats")]
     NoFunds(u64),
     #[error("parent of {vsize} vB above the limit of {max} vB")]

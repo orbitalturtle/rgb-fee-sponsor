@@ -57,7 +57,7 @@ pub enum TransferState {
     Failed,
     /// nobody paid before the quote expired, or we couldn't submit the parent in time
     Expired,
-    /// the released parent failed a check: not paid for
+    /// the released parent failed a check, or the sender spent its inputs elsewhere: not paid for
     Unpaid(String),
     /// `child_txid` changes whenever the fee is raised
     Submitted { parent_txid: Txid, child_txid: Txid },
@@ -346,7 +346,8 @@ impl Sponsor {
         Ok(None)
     }
 
-    /// Follow a submitted package until it confirms: raise its fee if the market's went up.
+    /// Follow a submitted package until it confirms: raise its fee if the market's went up, and
+    /// submit it again if the node dropped it.
     fn follow(&mut self, id: &str, parent_txid: Txid) -> Result<Option<TransferState>, Error> {
         let entry = &self.quotes[id];
         let package = entry.package.as_ref().expect("submitted");
@@ -367,9 +368,17 @@ impl Sponsor {
                 child_txid,
             }));
         }
-        // the node dropped the package
         if parent.is_none() {
-            return Ok(None);
+            if let Some(input) = self.bitcoind_rpc.double_spent_input(&package.parent)? {
+                let coin = package.coin;
+                self.pool.release(&coin);
+                self.quotes.get_mut(id).expect("listed").package = None;
+                return Ok(Some(double_spent(input)));
+            }
+            // too late to submit it again
+            if now() > entry.submit_by {
+                return Ok(None);
+            }
         }
         let submitted = |child_txid| {
             Some(TransferState::Submitted {
@@ -382,8 +391,18 @@ impl Sponsor {
         if fee_rate > last.fee_rate && !self.has_failed(id)? {
             return self.submit_child(id, fee_rate).map(submitted);
         }
-        // the last raise may not have reached the node
-        Ok(live.and_then(|(txid, _)| submitted(txid)))
+        let last_txid = last.tx.compute_txid();
+        match (parent, live) {
+            // the last raise may not have reached the node
+            (_, Some((txid, _))) if txid == last_txid => Ok(submitted(txid)),
+            // paid for by somebody else's child
+            (Some(_), None) => Ok(None),
+            _ => {
+                self.bitcoind_rpc
+                    .submit_package(&package.parent, &last.tx)?;
+                Ok(submitted(last_txid))
+            }
+        }
     }
 
     /// Whether our wallet has failed the transfer.
@@ -410,11 +429,15 @@ impl Sponsor {
             children: vec![],
         });
         // on an error, the next pass finds out whether the node took the package
-        let child_txid = self.submit_child(id, self.pricing.paid_fee_rate())?;
-        Ok(TransferState::Submitted {
-            parent_txid: parent.compute_txid(),
-            child_txid,
-        })
+        match self.submit_child(id, self.pricing.paid_fee_rate()) {
+            Ok(child_txid) => Ok(TransferState::Submitted {
+                parent_txid: parent.compute_txid(),
+                child_txid,
+            }),
+            // e.g. because of an invalid signature: until the next pass, others can use the coin
+            Err(e @ Error::Refused(_)) => self.resolve_package(id)?.ok_or(e),
+            Err(e) => Err(e),
+        }
     }
 
     /// Submit the package of `id` with a new child paying `fee_rate`, which replaces the last one.

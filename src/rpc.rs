@@ -102,7 +102,7 @@ impl BitcoindRpc {
             json!([[serialize_hex(parent), serialize_hex(child)]]),
         )?;
         if res["package_msg"] != "success" {
-            return Err(Error::Rpc(format!("submitpackage: {res}")));
+            return Err(Error::Refused(res.to_string()));
         }
         Ok(())
     }

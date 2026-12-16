@@ -1,7 +1,8 @@
 # rgb-fee-sponsor
 
 Pays the Bitcoin fee of zero-fee RGB sends and is paid back in the asset, inside the same
-transaction. PoC of build-plan step 1 (core loop on regtest) of the Fee Sponsor design.
+transaction. PoC of build-plan steps 1 and 2 (core loop on regtest, funding pool and
+fee raises) of the Fee Sponsor design.
 
 The sender's wallet adds the Fee Sponsor's invoice as a second recipient and sends with
 `fee_rate = 0`: a version 3 parent with a P2A output (rgb-lib PR #8, for RGB-Tools/rgb-lib#136).
@@ -20,13 +21,16 @@ output and a pool UTXO and pays for both.
 | `sponsor` | The loop: quote → check → fund and submit → confirmed → settled |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
 
-Not yet (later build-plan steps): resubmitting dropped packages, HTTP API, persistence, market fee rate and asset price.
+Not yet (later build-plan steps): HTTP API, persistence, market fee rate and asset price.
 
 Still to do after submitting:
 
 - If the package is submitted in time but confirms only after rgb-lib's deadline (at least 48 hours
   after the quote), the RGB wallet has already failed the transfer. The Fee Sponsor then paid the
   Bitcoin fee but its wallet doesn't show the asset, and the quote stays `Confirmed`.
+- If nodes drop a package and it's too late to submit it again, the quote stays `Submitted` and its
+  coin reserved until a restart.
+- A transfer is done after one confirmation and not followed any more, so a reorg goes unnoticed.
 - A fee is only raised as far as the coin in use can pay. The pool's `coin_value` should therefore
   cover the largest parent at `max_fee_rate`.
 

@@ -26,7 +26,7 @@ use rgb_fee_sponsor::{
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
     bitcoin::{
-        Amount, Network, Psbt, TxOut, Txid,
+        Amount, Network, Psbt, TxOut, Txid, Witness,
         consensus::encode::{deserialize_hex, serialize_hex},
         transaction::Version,
     },
@@ -76,6 +76,14 @@ fn mine(blocks: u64) {
     let address = miner().call("getnewaddress", json!([])).unwrap();
     miner()
         .call("generatetoaddress", json!([blocks, address]))
+        .unwrap();
+}
+
+/// Mine a block with just `tx`, whether or not the mempool would take it.
+fn mine_tx(tx: &str) {
+    let address = miner().call("getnewaddress", json!([])).unwrap();
+    miner()
+        .call("generateblock", json!([address, [tx]]))
         .unwrap();
 }
 
@@ -1121,6 +1129,87 @@ fn lost_raise_reply_is_recovered() {
     assert_ne!(raised, first);
     assert!(in_mempool(&raised));
     assert_eq!(submissions.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn dropped_package_is_submitted_again() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // while the flag is set, the node doesn't know any TX, until the next submission
+    let dropped = Arc::new(AtomicBool::new(false));
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let (flag, count) = (dropped.clone(), submissions.clone());
+    let mut w = world_on(node_behind(move |request, reply| {
+        if request.contains("submitpackage") {
+            count.fetch_add(1, Ordering::SeqCst);
+            flag.store(false, Ordering::SeqCst);
+        } else if request.contains("getrawtransaction") && flag.load(Ordering::SeqCst) {
+            return Some(r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#.to_string());
+        }
+        Some(reply)
+    }));
+    let (quote, _) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(submissions.load(Ordering::SeqCst), 1);
+
+    dropped.store(true, Ordering::SeqCst);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(submissions.load(Ordering::SeqCst), 2);
+    assert_eq!(*w.sponsor.status(&quote.quote_id).unwrap(), state);
+}
+
+#[test]
+fn refused_package_holds_no_coin() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let recipients = vec![to_bob, sponsor_recipient(&quote).unwrap()];
+    let psbt = w.sender.send_begin(&w.asset_id, recipients, false);
+    let signed = w.sender.wallet.sign_psbt(psbt, None).unwrap();
+    // an invalid signature, which doesn't change the TXID
+    let mut signed = Psbt::from_str(&signed).unwrap();
+    let witness = signed.inputs[0].final_script_witness.as_mut().unwrap();
+    let mut items = witness.to_vec();
+    items[0][10] ^= 1;
+    *witness = Witness::from_slice(&items);
+    let sender = &mut w.sender;
+    sender
+        .wallet
+        .send_end(sender.online, signed.to_string())
+        .unwrap();
+
+    wait_for("package refused", || {
+        w.bob.refresh();
+        let errors = w.sponsor.tick().unwrap();
+        errors.contains_key(&quote.quote_id)
+    });
+    assert_eq!(w.drain_pool().len(), 3);
+}
+
+#[test]
+fn parent_double_spent_after_submitting_frees_its_coin() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, conflict) = w.sponsored_send_with_conflict();
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    mine_tx(&conflict);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Unpaid("input 0 spent or unknown".to_string())
+    );
+    let coins = w.drain_pool();
+    assert_eq!(
+        coins
+            .iter()
+            .filter(|c| c.value == Amount::from_sat(100_000))
+            .count(),
+        3
+    );
 }
 
 #[test]
