@@ -120,6 +120,25 @@ impl Pool {
         Ok(self.find(bitcoind_rpc, min, min)?.is_some())
     }
 
+    /// Like `has_coin`, but only looks among the known coins, so it never reads the UTXO set.
+    pub fn has_known_coin(
+        &mut self,
+        bitcoind_rpc: &BitcoindRpc,
+        min: Amount,
+    ) -> Result<bool, Error> {
+        Ok(self.find_confirmed(bitcoind_rpc, min, min)?.is_some())
+    }
+
+    /// Whether the last listing is long enough ago for another one.
+    pub fn can_list(&self) -> bool {
+        self.next_listing.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// Whether a fan-out waits for a block.
+    pub fn is_splitting(&self) -> bool {
+        self.fan_out.is_some()
+    }
+
     /// Reserve a confirmed UTXO of at least `min`, and of `wanted` if possible, that no other child
     /// uses.
     pub fn take(
@@ -148,6 +167,23 @@ impl Pool {
         min: Amount,
         wanted: Amount,
     ) -> Result<Option<Coin>, Error> {
+        if let Some(coin) = self.find_confirmed(bitcoind_rpc, min, wanted)? {
+            return Ok(Some(coin));
+        }
+        if !self.can_list() {
+            return Ok(None);
+        }
+        self.list(bitcoind_rpc)?;
+        Ok(self.find_known(min, wanted))
+    }
+
+    /// Like `find`, but only among the known coins. Forgets those that are gone.
+    fn find_confirmed(
+        &mut self,
+        bitcoind_rpc: &BitcoindRpc,
+        min: Amount,
+        wanted: Amount,
+    ) -> Result<Option<Coin>, Error> {
         while let Some(coin) = self.find_known(min, wanted) {
             let info = bitcoind_rpc.get_tx_out(&coin.outpoint)?;
             if info.is_some_and(|i| i.confirmations > 0) {
@@ -156,11 +192,7 @@ impl Pool {
             // a reorg can undo a known coin
             self.known.retain(|c| c.outpoint != coin.outpoint);
         }
-        if self.next_listing.is_some_and(|at| Instant::now() < at) {
-            return Ok(None);
-        }
-        self.list(bitcoind_rpc)?;
-        Ok(self.find_known(min, wanted))
+        Ok(None)
     }
 
     /// The smallest free coin of at least `wanted`, or else the largest of at least `min`. A much

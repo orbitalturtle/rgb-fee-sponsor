@@ -15,13 +15,14 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState,
+    Error, Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, TransferState, api,
     child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Coin, Pool, Target},
     pricing::{Pricing, package_sats},
     rpc::BitcoindRpc,
+    service::Config,
 };
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
@@ -32,12 +33,12 @@ use rgb_lib::{
     },
     keys::{WitnessVersion, generate_keys},
     wallet::{
-        AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient,
-        RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet, WalletData,
-        WitnessData,
+        AssetFilter, DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, ReceiveData,
+        Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet,
+        WalletData, WitnessData,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BITCOIND: &str = "http://127.0.0.1:28443";
@@ -331,7 +332,7 @@ fn world_with_times(
             contracts.path().to_string_lossy().into_owned(),
         )
         .unwrap();
-    sponsor.wallet().accept_asset(&contract).unwrap();
+    sponsor.wallet().accept_asset(&asset_id, &contract).unwrap();
     World {
         sender,
         bob,
@@ -397,7 +398,10 @@ impl World {
                 contracts.path().to_string_lossy().into_owned(),
             )
             .unwrap();
-        self.sponsor.wallet().accept_asset(&contract).unwrap();
+        self.sponsor
+            .wallet()
+            .accept_asset(&asset_id, &contract)
+            .unwrap();
         (sender, asset_id)
     }
 
@@ -513,6 +517,13 @@ fn underpaid_send_is_nacked() {
     });
     assert_eq!(w.sender.balance(&w.asset_id), ISSUED);
     assert!(!in_mempool(&txid));
+
+    // finished transfers are kept for a while
+    let known = |w: &World| w.sponsor.report(&quote.quote_id).is_some();
+    w.sponsor.forget_finished(3_600);
+    assert!(known(&w));
+    w.sponsor.forget_finished(0);
+    assert!(!known(&w));
 }
 
 #[test]
@@ -546,7 +557,42 @@ fn quote_for_an_unaccepted_asset_fails() {
         .issue_asset_nia("OTHER".into(), "Other".into(), 0, vec![1])
         .unwrap()
         .asset_id;
-    assert!(w.sponsor.quote(&other, 300).is_err());
+    assert!(matches!(
+        w.sponsor.quote(&other, 300),
+        Err(Error::AssetNotAccepted(_))
+    ));
+}
+
+#[test]
+fn asset_can_be_accepted_again_after_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_string_lossy().into_owned();
+    let sender = &w.sender.wallet;
+    let contract = sender.export_contract(w.asset_id.clone(), path).unwrap();
+    // the wallet knows it already
+    let wallet = w.sponsor.wallet();
+    wallet.accept_asset(&w.asset_id, &contract).unwrap();
+    assert_eq!(wallet.assets(), [w.asset_id.clone()]);
+    // a contract of another asset than named
+    let other = w.asset_id.replace("rgb:", "rgb:x");
+    assert!(wallet.accept_asset(&other, &contract).is_err());
+    assert_eq!(wallet.assets().len(), 1);
+}
+
+#[test]
+fn withdrawn_quote_frees_its_slot() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut quotes = vec![];
+    while let Ok(quote) = w.sponsor.quote(&w.asset_id, 300) {
+        quotes.push(quote);
+    }
+    w.sponsor.withdraw(&quotes[0]).unwrap();
+    assert!(w.sponsor.report(&quotes[0].quote_id).is_none());
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert!(w.sponsor.quote(&w.asset_id, 300).is_err());
 }
 
 #[test]
@@ -1406,4 +1452,192 @@ fn tx_is_not_unknown_while_the_node_indexes() {
         Some(reply.replace(done, busy))
     });
     assert!(indexing.tx_confirmations(&unknown).is_err());
+}
+
+/// The API of a running Fee Sponsor.
+struct Api {
+    url: String,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Api {
+    /// Serve `sponsor`, with a pass every `poll_secs`, and wait for the first.
+    fn serve(sponsor: Sponsor, poll_secs: u64) -> Self {
+        let config = Config {
+            poll: Duration::from_secs(poll_secs),
+            ..Default::default()
+        };
+        let (service, _thread) = Service::start(sponsor, config);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}/json-rpc", listener.local_addr().unwrap());
+        rt.spawn(async { axum::serve(listener, api::router(service)).await.unwrap() });
+        let api = Self { url, _rt: rt };
+        wait_for("first pass", || {
+            api.call("asset.list", json!({}))["result"]["assets"] != json!([])
+        });
+        api
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        ureq::post(&self.url)
+            .send_json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    }
+
+    fn quote(&self, asset_id: &str, vsize: u64) -> Quote {
+        let params = json!({"asset_id": asset_id, "vsize": vsize.to_string()});
+        let reply = self.call("quote.create", params);
+        let text = |name: &str| {
+            let value = reply["result"][name].as_str();
+            value.unwrap_or_else(|| panic!("{reply}")).to_string()
+        };
+        Quote {
+            quote_id: text("quote_id"),
+            asset_id: text("asset_id"),
+            fee_amount: text("fee_amount").parse().unwrap(),
+            invoice: Invoice::new(text("invoice")).unwrap(),
+            max_vsize: text("max_vsize").parse().unwrap(),
+            expires_at: text("expires_at").parse().unwrap(),
+        }
+    }
+
+    fn status(&self, quote: &Quote) -> Value {
+        self.call("transfer.status", json!({"quote_id": quote.quote_id}))["result"].clone()
+    }
+
+    /// Wait until the transfer gets to `state`.
+    fn wait_until(&self, quote: &Quote, state: &str, mut meanwhile: impl FnMut()) -> Value {
+        wait_for(state, || {
+            meanwhile();
+            self.status(quote)["state"] == state
+        });
+        self.status(quote)
+    }
+}
+
+#[test]
+fn sponsored_send_over_the_api_settles() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let World {
+        mut sender,
+        mut bob,
+        bob_invoice,
+        sponsor,
+        asset_id,
+        _fee_dir,
+    } = world();
+    let api = Api::serve(sponsor, 1);
+    assert_eq!(
+        api.call("server.info", json!({}))["result"]["accepting_quotes"],
+        true
+    );
+    let assets = api.call("asset.list", json!({}));
+    let accepted = &assets["result"]["assets"][0];
+    assert_eq!(accepted["asset_id"], asset_id);
+
+    let to_bob = blind_recipient(&bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut sender, &asset_id, vec![to_bob.clone()]);
+    let quote = api.quote(&asset_id, vsize);
+    let limit = |name: &str| accepted[name].as_str().unwrap().parse::<u64>().unwrap();
+    assert!((limit("min_fee_amount")..=limit("max_fee_amount")).contains(&quote.fee_amount));
+    assert_eq!(api.status(&quote), json!({"state": "quoted"}));
+
+    let txid = sender.send(&asset_id, vec![to_bob, sponsor_recipient(&quote).unwrap()]);
+    // the recipient hasn't accepted yet
+    assert_eq!(
+        api.wait_until(&quote, "acked", || {}),
+        json!({"state": "acked", "txid": txid.to_string()})
+    );
+    let submitted = api.wait_until(&quote, "submitted", || bob.refresh());
+    assert_eq!(submitted["txid"], txid.to_string());
+    assert_eq!(submitted["fee_rate"], "2");
+    assert_eq!(submitted["confirmations"], "0");
+    let child: Txid = submitted["child_txid"].as_str().unwrap().parse().unwrap();
+    assert!(in_mempool(&child));
+
+    mine(1);
+    let settled = api.wait_until(&quote, "settled", || {});
+    assert_eq!(
+        settled,
+        json!({
+            "state": "settled",
+            "txid": txid.to_string(),
+            "child_txid": child.to_string(),
+            "fee_rate": "2",
+            "confirmations": "1",
+        })
+    );
+}
+
+#[test]
+fn api_accepts_quotes_once_a_deposit_confirms() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let address = w.sponsor.pool().address().to_string();
+    let api = Api::serve(w.sponsor, 1);
+    let accepting = || api.call("server.info", json!({}))["result"]["accepting_quotes"] == true;
+    assert!(!accepting());
+    // which the pool then splits
+    send_btc(&address, 0.00045);
+    mine(1);
+    wait_for("split", || {
+        node().call("getrawmempool", json!([])).unwrap() != json!([])
+    });
+    assert!(!accepting());
+    mine(1);
+    wait_for("quotes accepted", accepting);
+    api.quote(&w.asset_id, 300);
+}
+
+#[test]
+fn underpaid_send_is_reported_by_the_api() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let w = world();
+    let (mut sender, asset_id, api) = (w.sender, w.asset_id, Api::serve(w.sponsor, 3_600));
+    let quote = api.quote(&asset_id, 300);
+    let mut underpaid = sponsor_recipient(&quote).unwrap();
+    underpaid.assignment = Assignment::Fungible(quote.fee_amount - 1);
+    sender.send(
+        &asset_id,
+        vec![blind_recipient(&w.bob_invoice, TO_BOB), underpaid],
+    );
+    // the next regular pass is an hour away
+    let nacked = api.wait_until(&quote, "nacked", || {
+        let notified = api.call("transfer.notify", json!({"quote_id": quote.quote_id}));
+        assert_eq!(notified["result"], true);
+    });
+    assert!(nacked["reason"].is_string(), "{nacked}");
+}
+
+#[test]
+fn api_refuses_quotes_while_the_node_is_down() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let unreachable = BitcoindRpc::new("http://127.0.0.1:1", "user", "password");
+    let w = world_with_empty_pool(unreachable);
+    let api = Api::serve(w.sponsor, 3_600);
+    let info = api.call("server.info", json!({}));
+    assert_eq!(info["result"]["accepting_quotes"], false);
+    let quote = |asset_id: &str, vsize: &str| {
+        let params = json!({"asset_id": asset_id, "vsize": vsize});
+        api.call("quote.create", params)["error"]["code"].clone()
+    };
+    assert_eq!(quote(&w.asset_id, "300"), -1100);
+    // requests that we would never accept say so all the same
+    assert_eq!(quote("rgb:other", "300"), -1101);
+    assert_eq!(quote(&w.asset_id, "1001"), -1102);
+
+    let status = |request: Result<ureq::Response, ureq::Error>| match request {
+        Err(ureq::Error::Status(status, _)) => status,
+        other => panic!("{other:?}"),
+    };
+    let post = || ureq::post(&api.url);
+    assert_eq!(status(ureq::get(&api.url).call()), 405);
+    assert_eq!(status(post().send_string("{}")), 415);
+    let json = post().set("Content-Type", "application/json");
+    assert_eq!(status(json.send_string(&" ".repeat(20_000))), 413);
 }

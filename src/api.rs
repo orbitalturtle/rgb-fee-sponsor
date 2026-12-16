@@ -1,0 +1,435 @@
+//! The protocol's JSON-RPC 2.0 interface, see SPEC.md.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Map, Value, json};
+
+use crate::{Error, Quote, Report, Service, pricing::MIN_PARENT_VSIZE, service::QuoteError};
+
+const PROTOCOL_VERSION: &str = "0.1";
+
+/// The largest request, in bytes: ours need a few hundred.
+const MAX_REQUEST: usize = 16 * 1024;
+
+/// What a wallet should wait after `-1103`.
+const RETRY_AFTER_SECS: u64 = 5;
+
+/// The HTTP routes. TLS, rate limits per wallet and timeouts for slow connections are up to the
+/// reverse proxy in front.
+pub fn router(service: Service) -> Router {
+    Router::new()
+        .route("/json-rpc", post(handle))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST))
+        .with_state(service)
+}
+
+async fn handle(State(service): State<Service>, headers: HeaderMap, body: Bytes) -> Response {
+    // browsers let any web page send other types
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let media_type = content_type.and_then(|v| v.split(';').next());
+    if !media_type.is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")) {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    Json(reply(&service, &body).await).into_response()
+}
+
+async fn reply(service: &Service, body: &[u8]) -> Value {
+    let (id, call) = parse(body);
+    let result = match call {
+        Ok(call) => dispatch(service, &call).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e.to_json()}),
+    }
+}
+
+struct Call {
+    method: String,
+    params: Map<String, Value>,
+}
+
+/// An `error` object.
+#[derive(Debug)]
+struct Failure {
+    code: i64,
+    message: &'static str,
+    data: Option<Value>,
+}
+
+impl Failure {
+    fn new(code: i64, message: &'static str) -> Self {
+        Self {
+            code,
+            message,
+            data: None,
+        }
+    }
+
+    fn with(code: i64, message: &'static str, data: Value) -> Self {
+        Self {
+            data: Some(data),
+            ..Self::new(code, message)
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(data) = &self.data {
+            error["data"] = data.clone();
+        }
+        error
+    }
+}
+
+fn not_accepting() -> Failure {
+    Failure::new(-1100, "Not accepting quotes")
+}
+
+fn invalid(fields: &[&str]) -> Failure {
+    Failure::with(-1200, "Invalid", json!({"fields": fields}))
+}
+
+fn quote_not_found() -> Failure {
+    Failure::new(-1400, "Quote not found")
+}
+
+/// The ID to answer with, and the call if the envelope is right.
+fn parse(body: &[u8]) -> (Value, Result<Call, Failure>) {
+    let invalid_request = || Err(Failure::new(-32600, "Invalid Request"));
+    let mut request = match serde_json::from_slice(body) {
+        Ok(Value::Object(request)) => request,
+        Ok(_) => return (Value::Null, invalid_request()),
+        Err(_) => return (Value::Null, Err(Failure::new(-32700, "Parse error"))),
+    };
+    let id = match request.remove("id") {
+        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => id,
+        _ => return (Value::Null, invalid_request()),
+    };
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return (id, invalid_request());
+    }
+    let Some(Value::String(method)) = request.remove("method") else {
+        return (id, invalid_request());
+    };
+    let params = match request.remove("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(params)) => params,
+        Some(_) => return (id, Err(Failure::new(-32602, "Invalid params"))),
+    };
+    (id, Ok(Call { method, params }))
+}
+
+/// The parameters `names`, which are all strings.
+fn strings<'a, const N: usize>(
+    params: &'a Map<String, Value>,
+    names: [&str; N],
+) -> Result<[&'a str; N], Failure> {
+    let value = |name: &str| params.get(name).filter(|v| !v.is_null());
+    let missing: Vec<&str> = names.into_iter().filter(|n| value(n).is_none()).collect();
+    if !missing.is_empty() {
+        let data = json!({"fields": missing});
+        return Err(Failure::with(-1300, "Missing", data));
+    }
+    let string = |name: &str| value(name).and_then(Value::as_str);
+    let others: Vec<&str> = names.into_iter().filter(|n| string(n).is_none()).collect();
+    if !others.is_empty() {
+        return Err(invalid(&others));
+    }
+    Ok(names.map(|n| string(n).expect("checked")))
+}
+
+/// A decimal string. `parse` alone would also take a plus sign.
+fn decimal(text: &str) -> Option<u64> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
+    match call.method.as_str() {
+        "server.info" => Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
+            "current_time": now().to_string(),
+            "accepting_quotes": service.accepting_quotes(),
+        })),
+        "asset.list" => {
+            let (assets, max_vsize) = service.assets();
+            let assets: Vec<Value> = assets
+                .iter()
+                .map(|a| {
+                    json!({
+                        "asset_id": a.asset_id,
+                        "min_fee_amount": a.min_fee_amount.to_string(),
+                        "max_fee_amount": a.max_fee_amount.to_string(),
+                    })
+                })
+                .collect();
+            Ok(json!({"assets": assets, "max_vsize": max_vsize.to_string()}))
+        }
+        "quote.create" => {
+            let [asset_id, vsize] = strings(&call.params, ["asset_id", "vsize"])?;
+            let vsize = decimal(vsize)
+                .filter(|v| *v >= MIN_PARENT_VSIZE)
+                .ok_or_else(|| invalid(&["vsize"]))?;
+            let quote = service.quote(asset_id, vsize).await;
+            quote.map(|q| quote_json(&q)).map_err(quote_failure)
+        }
+        "transfer.status" => {
+            let [quote_id] = strings(&call.params, ["quote_id"])?;
+            let report = service.report(quote_id).ok_or_else(quote_not_found)?;
+            Ok(report_json(&report))
+        }
+        "transfer.notify" => {
+            let [quote_id] = strings(&call.params, ["quote_id"])?;
+            service
+                .notify(quote_id)
+                .then_some(Value::Bool(true))
+                .ok_or_else(quote_not_found)
+        }
+        _ => Err(Failure::new(-32601, "Method not found")),
+    }
+}
+
+fn quote_json(quote: &Quote) -> Value {
+    json!({
+        "quote_id": quote.quote_id,
+        "asset_id": quote.asset_id,
+        "fee_amount": quote.fee_amount.to_string(),
+        "invoice": quote.invoice.invoice_string(),
+        "max_vsize": quote.max_vsize.to_string(),
+        "expires_at": quote.expires_at.to_string(),
+    })
+}
+
+fn quote_failure(error: QuoteError) -> Failure {
+    match error {
+        QuoteError::Refused(Error::AssetNotAccepted(_)) => {
+            Failure::new(-1101, "Asset not accepted")
+        }
+        QuoteError::Refused(Error::ParentTooLarge { max, .. }) => Failure::with(
+            -1102,
+            "Transaction too large",
+            json!({"max_vsize": max.to_string()}),
+        ),
+        QuoteError::Busy => Failure::with(
+            -1103,
+            "Too many requests",
+            json!({"retry_after_secs": RETRY_AFTER_SECS.to_string()}),
+        ),
+        // our own trouble: logged by the service, and none of the wallet's business
+        QuoteError::Refused(_) | QuoteError::Unavailable => not_accepting(),
+    }
+}
+
+/// Leaves out what isn't known or doesn't apply.
+fn report_json(report: &Report) -> Value {
+    let fields = [
+        ("txid", report.txid.map(|t| t.to_string())),
+        ("child_txid", report.child_txid.map(|t| t.to_string())),
+        ("fee_rate", report.fee_rate.map(|r| r.to_string())),
+        ("confirmations", report.confirmations.map(|c| c.to_string())),
+        ("reason", report.reason.clone()),
+    ];
+    let mut json = json!({"state": report.state});
+    for (name, value) in fields {
+        if let Some(value) = value {
+            json[name] = Value::String(value);
+        }
+    }
+    json
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::service::tests::fake;
+
+    /// The sponsor refuses any asset but one, and is out of funds for that one.
+    fn service() -> Service {
+        let submitted = Report {
+            state: "submitted",
+            txid: Some(
+                "cbcc7a7e01884c0493372da517f21cf52d90bf9715868086a1bdbaea5ddde5f6"
+                    .parse()
+                    .unwrap(),
+            ),
+            child_txid: Some(
+                "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0"
+                    .parse()
+                    .unwrap(),
+            ),
+            fee_rate: Some(2),
+            confirmations: Some(0),
+            reason: None,
+        };
+        let reports = HashMap::from([("known".to_string(), submitted)]);
+        fake(reports, |asset_id, vsize| match (asset_id, vsize) {
+            ("rgb:usdt", 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
+            ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
+            _ => Err(Error::AssetNotAccepted(asset_id.to_string())),
+        })
+    }
+
+    fn ask(body: &str) -> Value {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(reply(&service(), body.as_bytes()))
+    }
+
+    fn call(method: &str, params: Value) -> Value {
+        ask(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string())
+    }
+
+    fn error(reply: &Value) -> (i64, Value) {
+        assert!(reply.get("result").is_none(), "{reply}");
+        let error = &reply["error"];
+        assert!(error["message"].is_string());
+        (error["code"].as_i64().unwrap(), error["data"].clone())
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        for (body, code, id) in [
+            ("{", -32700, json!(null)),
+            ("", -32700, json!(null)),
+            ("3", -32600, json!(null)),
+            // batches
+            (
+                r#"[{"jsonrpc":"2.0","id":1,"method":"server.info"}]"#,
+                -32600,
+                json!(null),
+            ),
+            // notifications
+            (
+                r#"{"jsonrpc":"2.0","method":"server.info"}"#,
+                -32600,
+                json!(null),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":{},"method":"server.info"}"#,
+                -32600,
+                json!(null),
+            ),
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"server.info"}"#,
+                -32600,
+                json!(1),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"a","method":5}"#,
+                -32600,
+                json!("a"),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.info","params":[]}"#,
+                -32602,
+                json!(1),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#,
+                -32601,
+                json!(1),
+            ),
+        ] {
+            let reply = ask(body);
+            assert_eq!(error(&reply).0, code, "{body}");
+            assert_eq!(reply["id"], id, "{body}");
+            assert_eq!(reply["jsonrpc"], "2.0");
+        }
+    }
+
+    #[test]
+    fn info_and_assets_are_served() {
+        let reply = ask(r#"{"jsonrpc":"2.0","id":"x","method":"server.info","params":null}"#);
+        assert_eq!(reply["id"], "x");
+        let info = &reply["result"];
+        assert_eq!(info["protocol_version"], "0.1");
+        assert_eq!(info["accepting_quotes"], true);
+        assert!(decimal(info["current_time"].as_str().unwrap()).unwrap() > 1_700_000_000);
+
+        let asset = json!({
+            "asset_id": "rgb:usdt", "min_fee_amount": "450", "max_fee_amount": "2320"
+        });
+        assert_eq!(
+            call("asset.list", json!({}))["result"],
+            json!({"assets": [asset], "max_vsize": "1000"})
+        );
+    }
+
+    #[test]
+    fn quote_requests_are_checked() {
+        let quote = |params| error(&call("quote.create", params));
+        let fields = |names: &[&str]| json!({"fields": names});
+        assert_eq!(quote(json!({})), (-1300, fields(&["asset_id", "vsize"])));
+        assert_eq!(
+            quote(json!({"asset_id": "rgb:usdt", "vsize": null})),
+            (-1300, fields(&["vsize"]))
+        );
+        assert_eq!(
+            quote(json!({"asset_id": 1, "vsize": 300})),
+            (-1200, fields(&["asset_id", "vsize"]))
+        );
+        for vsize in [
+            "",
+            "+300",
+            "-1",
+            "3e2",
+            "300.0",
+            " 300",
+            "0",
+            "64",
+            "99999999999999999999",
+        ] {
+            assert_eq!(
+                quote(json!({"asset_id": "rgb:usdt", "vsize": vsize})),
+                (-1200, fields(&["vsize"])),
+                "{vsize}"
+            );
+        }
+        let sized = |asset_id, vsize| quote(json!({"asset_id": asset_id, "vsize": vsize}));
+        assert_eq!(sized("rgb:other", "300"), (-1101, Value::Null));
+        assert_eq!(
+            sized("rgb:usdt", "1001"),
+            (-1102, json!({"max_vsize": "1000"}))
+        );
+        assert_eq!(sized("rgb:usdt", "300"), (-1100, Value::Null));
+    }
+
+    #[test]
+    fn transfers_are_reported() {
+        let known = json!({"quote_id": "known"});
+        assert_eq!(
+            call("transfer.status", known.clone())["result"],
+            json!({
+                "state": "submitted",
+                "txid": "cbcc7a7e01884c0493372da517f21cf52d90bf9715868086a1bdbaea5ddde5f6",
+                "child_txid": "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0",
+                "fee_rate": "2",
+                "confirmations": "0",
+            })
+        );
+        assert_eq!(call("transfer.notify", known)["result"], true);
+        for method in ["transfer.status", "transfer.notify"] {
+            assert_eq!(error(&call(method, json!({"quote_id": "other"}))).0, -1400);
+            assert_eq!(error(&call(method, json!({}))).0, -1300);
+        }
+    }
+}

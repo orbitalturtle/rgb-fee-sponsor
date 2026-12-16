@@ -7,6 +7,7 @@ use std::{
 };
 
 use rgb_lib::{
+    TransferStatus,
     bitcoin::{Amount, Transaction, Txid},
     wallet::Invoice,
 };
@@ -47,7 +48,7 @@ pub struct Quote {
     pub expires_at: u64,
 }
 
-/// Where a sponsored transfer is. PoC subset of the design's states.
+/// Where a sponsored transfer is. [`Report`] has the finer states that the API shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferState {
     /// waiting for the payment and the released parent
@@ -72,14 +73,113 @@ pub enum TransferState {
     },
 }
 
+impl TransferState {
+    fn is_final(&self) -> bool {
+        match self {
+            Self::Quoted | Self::Submitted { .. } | Self::Confirmed { .. } => false,
+            Self::Failed | Self::Expired | Self::Unpaid(_) | Self::Settled { .. } => true,
+        }
+    }
+}
+
+/// How far a payment is while its transfer is `Quoted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// no payment yet
+    Quoted,
+    /// the consignment has recent history: rgb-lib accepts it once that has enough confirmations
+    Received,
+    /// we accepted the payment, and wait for the other recipients
+    Acked,
+    /// we have the parent
+    Released,
+}
+
+/// Where a transfer is, as the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// a state of the protocol
+    pub state: &'static str,
+    /// the parent
+    pub txid: Option<Txid>,
+    /// our child, if it is the one that pays
+    pub child_txid: Option<Txid>,
+    /// what our child pays, in sat/vB
+    pub fee_rate: Option<u64>,
+    /// confirmations of the parent, once submitted. No longer counted once settled
+    pub confirmations: Option<u64>,
+    /// why the Fee Sponsor didn't pay
+    pub reason: Option<String>,
+}
+
 struct Entry {
     quote: Quote,
     /// UNIX timestamp in seconds. Never submit later
     submit_by: u64,
     state: TransferState,
+    /// UNIX timestamp in seconds, once the state is final
+    finished_at: Option<u64>,
+    progress: Progress,
+    /// the parent, once we know of it
+    txid: Option<Txid>,
+    /// sat/vB the confirmed child paid
+    fee_rate: Option<u64>,
+    /// confirmations of the parent
+    confirmations: u64,
     /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
     /// lost
     package: Option<Package>,
+}
+
+impl Entry {
+    fn report(&self) -> Report {
+        let mut report = Report {
+            state: "",
+            txid: self.txid,
+            child_txid: None,
+            fee_rate: None,
+            confirmations: None,
+            reason: None,
+        };
+        report.state = match &self.state {
+            TransferState::Quoted => match self.progress {
+                Progress::Quoted => "quoted",
+                Progress::Received => "received",
+                Progress::Acked => "acked",
+                Progress::Released => "released",
+            },
+            // once we have accepted the payment, only the others or the deadline can fail it
+            TransferState::Failed => match self.progress {
+                Progress::Quoted | Progress::Received => {
+                    report.reason = Some("too low, of another asset or invalid".to_string());
+                    "nacked"
+                }
+                Progress::Acked | Progress::Released => "expired",
+            },
+            TransferState::Expired => "expired",
+            TransferState::Unpaid(reason) => {
+                report.reason = Some(reason.clone());
+                "unpaid"
+            }
+            TransferState::Submitted { child_txid, .. } => {
+                report.child_txid = Some(*child_txid);
+                report.fee_rate = self.package.as_ref().and_then(|p| p.fee_rate(child_txid));
+                report.confirmations = Some(0);
+                "submitted"
+            }
+            TransferState::Confirmed { child_txid, .. }
+            | TransferState::Settled { child_txid, .. } => {
+                report.child_txid = *child_txid;
+                report.fee_rate = self.fee_rate;
+                report.confirmations = Some(self.confirmations);
+                match self.state {
+                    TransferState::Settled { .. } => "settled",
+                    _ => "confirmed",
+                }
+            }
+        };
+        report
+    }
 }
 
 struct Package {
@@ -91,6 +191,12 @@ struct Package {
 }
 
 impl Package {
+    /// What its child `txid` pays, in sat/vB.
+    fn fee_rate(&self, txid: &Txid) -> Option<u64> {
+        let child = self.children.iter().find(|c| c.tx.compute_txid() == *txid);
+        child.map(|c| c.fee_rate)
+    }
+
     /// The highest fee rate the coin can pay, in sat/vB.
     fn max_fee_rate(&self) -> u64 {
         let sats = self.coin.value.to_sat().saturating_sub(MIN_CHANGE_SATS);
@@ -163,14 +269,60 @@ impl Sponsor {
             .refill(&self.bitcoind_rpc, self.pricing.paid_fee_rate())
     }
 
+    /// Refuse a quote that we would never give.
+    pub fn check_request(&self, asset_id: &str, parent_vsize: u64) -> Result<(), Error> {
+        if !self.wallet.assets().iter().any(|a| a == asset_id) {
+            return Err(Error::AssetNotAccepted(asset_id.to_string()));
+        }
+        self.pricing.check_parent_vsize(parent_vsize)
+    }
+
+    /// Whether we can sponsor a parent of `parent_vsize` right now, and if not, why. Never reads
+    /// the node's whole UTXO set, as [`Sponsor::quote`] can.
+    pub fn check_ready(&mut self, parent_vsize: u64) -> Result<(), Error> {
+        self.pricing.check_fee_rate()?;
+        let coin_value = self.coin_value(parent_vsize);
+        if !self.pool.has_known_coin(&self.bitcoind_rpc, coin_value)? {
+            return Err(Error::NoFunds(coin_value.to_sat()));
+        }
+        Ok(())
+    }
+
+    /// Take back a quote that its sender never got.
+    pub fn withdraw(&mut self, quote: &Quote) -> Result<(), Error> {
+        if let Some(transfer) = self.wallet.transfer(&quote.asset_id, &quote.quote_id)? {
+            self.wallet.withdraw(&transfer)?;
+        }
+        self.quotes.remove(&quote.quote_id);
+        Ok(())
+    }
+
+    /// Forget the transfers that reached a final state at least `keep_secs` ago.
+    pub fn forget_finished(&mut self, keep_secs: u64) {
+        let now = now();
+        self.quotes.retain(|_, e| {
+            e.finished_at
+                .is_none_or(|at| now < at.saturating_add(keep_secs))
+        });
+    }
+
+    pub fn pricing(&self) -> &Pricing {
+        &self.pricing
+    }
+
+    /// IDs of the assets accepted as payment.
+    pub fn assets(&self) -> &[String] {
+        self.wallet.assets()
+    }
+
     /// Quote the fee for a parent of `parent_vsize`. The sender's wallet gets the size by building
     /// the send without signing, saving or reserving anything (`send_begin` with `dry_run`).
     ///
     /// Fails if the pool has no coin free that could pay for it now. The coin isn't reserved, or
     /// quotes that nobody pays would use up the pool.
     pub fn quote(&mut self, asset_id: &str, parent_vsize: u64) -> Result<Quote, Error> {
+        self.check_request(asset_id, parent_vsize)?;
         self.pricing.check_fee_rate()?;
-        self.pricing.check_parent_vsize(parent_vsize)?;
         let coin_value = self.coin_value(parent_vsize);
         if !self.pool.has_coin(&self.bitcoind_rpc, coin_value)? {
             return Err(Error::NoFunds(coin_value.to_sat()));
@@ -193,6 +345,11 @@ impl Sponsor {
                 quote: quote.clone(),
                 submit_by: quoted_at + self.submit_window_secs,
                 state: TransferState::Quoted,
+                finished_at: None,
+                progress: Progress::Quoted,
+                txid: None,
+                fee_rate: None,
+                confirmations: 0,
                 package: None,
             },
         );
@@ -206,6 +363,17 @@ impl Sponsor {
             .ok_or_else(|| Error::UnknownQuote(quote_id.to_string()))
     }
 
+    /// Where a transfer is. `None` if we don't know the quote.
+    pub fn report(&self, quote_id: &str) -> Option<Report> {
+        self.quotes.get(quote_id).map(Entry::report)
+    }
+
+    /// Where every transfer is, by quote ID.
+    pub fn reports(&self) -> HashMap<String, Report> {
+        let reports = self.quotes.iter();
+        reports.map(|(id, e)| (id.clone(), e.report())).collect()
+    }
+
     /// One pass of the loop over every open transfer, to be called repeatedly.
     ///
     /// Returns the quotes that failed to refresh or advance and why: they don't hold up the others, and are
@@ -214,15 +382,28 @@ impl Sponsor {
         let mut errors = self.wallet.refresh()?;
         let ids: Vec<String> = self.quotes.keys().cloned().collect();
         for id in ids {
-            match self.advance(&id) {
-                Ok(Some(state)) => self.quotes.get_mut(&id).expect("listed").state = state,
-                Ok(None) => {}
-                Err(e) => {
-                    errors.insert(id, e);
+            let advanced = self.advance(&id).map(|state| {
+                if let Some(state) = state {
+                    let entry = self.quotes.get_mut(&id).expect("listed");
+                    entry.finished_at = state.is_final().then(now);
+                    entry.state = state;
                 }
+            });
+            let counted = self.count_confirmations(&id);
+            if let Err(e) = advanced.and(counted) {
+                errors.insert(id, e);
             }
         }
         Ok(errors)
+    }
+
+    /// Look up the confirmations of a parent that confirmed but hasn't settled.
+    fn count_confirmations(&mut self, id: &str) -> Result<(), Error> {
+        if let TransferState::Confirmed { parent_txid, .. } = self.quotes[id].state {
+            let confirmations = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
+            self.quotes.get_mut(id).expect("listed").confirmations = confirmations.unwrap_or(0);
+        }
+        Ok(())
     }
 
     fn advance(&mut self, id: &str) -> Result<Option<TransferState>, Error> {
@@ -235,6 +416,14 @@ impl Sponsor {
                 }
                 let Some(transfer) = self.wallet.transfer(&quote.asset_id, id)? else {
                     return Ok(None);
+                };
+                let entry = self.quotes.get_mut(id).expect("listed");
+                entry.txid = fee_wallet::received(&transfer).txid.or(entry.txid);
+                entry.progress = match transfer.status {
+                    TransferStatus::WaitingSafeHeight => Progress::Received,
+                    TransferStatus::WaitingBroadcast => Progress::Acked,
+                    TransferStatus::WaitingConfirmations => Progress::Released,
+                    _ => entry.progress,
                 };
                 if fee_wallet::is_failed(&transfer) {
                     return Ok(Some(TransferState::Failed));
@@ -357,12 +546,15 @@ impl Sponsor {
         let live = self.live_child(package)?;
         if parent.is_some_and(|c| c > 0) {
             let child_txid = live.map(|(txid, _)| txid);
+            let fee_rate = child_txid.and_then(|txid| package.fee_rate(&txid));
             let coin = package.coin;
             if child_txid.is_none() {
                 // somebody else's child paid, so ours can't confirm any more
                 self.pool.release(&coin);
             }
-            self.quotes.get_mut(id).expect("listed").package = None;
+            let entry = self.quotes.get_mut(id).expect("listed");
+            entry.package = None;
+            entry.fee_rate = fee_rate;
             return Ok(Some(TransferState::Confirmed {
                 parent_txid,
                 child_txid,

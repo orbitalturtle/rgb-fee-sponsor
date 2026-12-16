@@ -1,8 +1,8 @@
 # rgb-fee-sponsor
 
 Pays the Bitcoin fee of zero-fee RGB sends and is paid back in the asset, inside the same
-transaction. PoC of build-plan steps 1 and 2 (core loop on regtest, funding pool and
-fee raises) of the Fee Sponsor design.
+transaction. This is a proof of concept that runs on regtest: it quotes fees over an API, pays for
+the sends from a pool of BTC coins, and raises the fee when the market rises.
 
 The sender's wallet adds the Fee Sponsor's invoice as a second recipient and sends with
 `fee_rate = 0`: a version 3 parent with a P2A output (rgb-lib PR #8, for RGB-Tools/rgb-lib#136).
@@ -19,9 +19,74 @@ output and a pool UTXO and pays for both.
 | `child` | Builds and signs the v3 child |
 | `rpc` | Client of a Bitcoin Core 29+ node with `-txindex`: `gettxout`, `submitpackage`, `scantxoutset` |
 | `sponsor` | The loop: quote → check → fund and submit → confirmed → settled |
+| `service` | Runs the loop on its own thread and answers requests from what it last published |
+| `api` | The JSON-RPC methods of the spec |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
 
-Not yet (later build-plan steps): HTTP API, persistence, market fee rate and asset price.
+## Try it on regtest
+
+Needs Rust 1.94 and Docker. The stack uses ports 28443, 60001 and 3100, and the API port 3200.
+
+```sh
+./regtest.sh start
+cargo run --example regtest
+```
+
+This starts the Fee Sponsor and its API with a test asset, then does one sponsored send through it and
+prints each state of the transfer, up to `settled`. It keeps serving until Ctrl-C, and prints a
+ready-made `curl` command for each request below. Nothing is kept between runs. Afterwards, stop the
+stack with `./regtest.sh stop`.
+
+This only runs on regtest for now. A program for testnet and mainnet will come later.
+
+### Using the API
+
+Requests are JSON-RPC 2.0 over HTTP `POST`, all to `/json-rpc`. Numbers are sent as strings.
+
+```sh
+curl -s http://127.0.0.1:3200/json-rpc -H 'Content-Type: application/json' \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "server.info"}'
+```
+
+| Method | Params | Returns |
+| --- | --- | --- |
+| `server.info` | | Version, and whether new quotes are accepted |
+| `asset.list` | | Assets accepted as payment, with the lowest and highest fee |
+| `quote.create` | `asset_id`, `vsize` | The fee in the asset and the invoice to pay it to |
+| `transfer.status` | `quote_id` | State, TXIDs, fee rate and confirmations |
+| `transfer.notify` | `quote_id` | `true`. Makes the Fee Sponsor check for the payment at once |
+
+To pay for a quote, a wallet adds its invoice as one more recipient of the send and sends with fee
+rate 0. That needs rgb-lib with zero-fee sends, so `curl` alone can't do it: the example shows each
+step.
+
+## Tests
+
+With the stack running:
+
+```sh
+cargo test
+```
+
+`cargo test -- --ignored` runs the expiry test, which takes over 5 minutes: rgb-lib waits that long
+after an invoice expires before it lets go of it.
+
+## Next steps
+
+Not yet: persistence, a binary to run, market fee rate and asset price.
+
+Before the API can face the internet:
+
+- It has no keys and no limits per wallet (an open question in the spec). Each quote takes a UTXO
+  slot until it expires, so a few dozen requests can use them all up.
+- A sender's proxy that accepts connections but never answers holds up each pass for up to 2 minutes,
+  and all quotes with it: rgb-lib refreshes one transfer after another.
+- The fees received stay on the RGB wallet's UTXOs and fill them up. Once no slot is left, quotes
+  fail until the operator creates more UTXOs. The service will have to do that itself.
+- It needs a reverse proxy for TLS, timeouts on slow connections and, for wallets in a browser, CORS
+  headers.
+- Listing the pool's coins reads the node's whole UTXO set, every 10 minutes and sometimes when the
+  pool runs out of coins. On mainnet that can take minutes, and quote requests fail meanwhile.
 
 Still to do after submitting:
 
@@ -36,18 +101,5 @@ Still to do after submitting:
 
 Parent size limit (`max_parent_vsize`, 1,000 vB in the tests), still to do:
 
-- Step 6, testnet pilot: replace 1,000 vB, a starting guess, with a limit based on real transfer
-  sizes.
-
-## Tests
-
-Needs Rust 1.94 and Docker. The stack uses ports 28443, 60001 and 3100.
-
-```sh
-./regtest.sh start
-cargo test
-./regtest.sh stop
-```
-
-`cargo test -- --ignored` runs the expiry test, which takes over 5 minutes: rgb-lib waits that long
-after an invoice expires before it lets go of it.
+- Replace 1,000 vB, a starting guess, with a limit based on real transfer sizes, from a testnet
+  pilot.

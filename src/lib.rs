@@ -6,6 +6,7 @@
 //! ACKed, the proxy releases the parent; the Fee Sponsor checks it, then submits it with a child
 //! that spends the P2A output and pays for both.
 
+pub mod api;
 pub mod child;
 pub mod client;
 pub mod error;
@@ -13,8 +14,10 @@ pub mod fee_wallet;
 pub mod pool;
 pub mod pricing;
 pub mod rpc;
+pub mod service;
 pub mod sponsor;
 pub mod validator;
 
 pub use error::Error;
-pub use sponsor::{Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState};
+pub use service::Service;
+pub use sponsor::{Quote, Report, SUBMIT_WINDOW_SECS, Sponsor, TransferState};

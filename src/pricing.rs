@@ -9,6 +9,9 @@ pub const CHILD_VSIZE: u64 = 160;
 /// The largest version 3 (TRUC) transaction that nodes relay, in vbytes.
 pub const TRUC_MAX_VSIZE: u64 = 10_000;
 
+/// The smallest transaction that nodes relay, in bytes without witness.
+pub const MIN_PARENT_VSIZE: u64 = 65;
+
 /// PoC pricing: a fixed fee rate and a fixed asset price. The service will read the fee rate
 /// from its node and the price from a feed.
 #[derive(Debug, Clone, Copy)]
@@ -25,9 +28,14 @@ pub struct Pricing {
 }
 
 impl Pricing {
+    /// The largest parent to quote for, in vbytes.
+    pub fn max_vsize(&self) -> u64 {
+        self.max_parent_vsize.min(TRUC_MAX_VSIZE)
+    }
+
     /// Refuse a parent too large to sponsor.
     pub fn check_parent_vsize(&self, vsize: u64) -> Result<(), Error> {
-        let max = self.max_parent_vsize.min(TRUC_MAX_VSIZE);
+        let max = self.max_vsize();
         if vsize > max {
             return Err(Error::ParentTooLarge { vsize, max });
         }

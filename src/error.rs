@@ -9,6 +9,8 @@ pub enum Error {
     Refused(String),
     #[error("no confirmed funding UTXO of at least {0} sats")]
     NoFunds(u64),
+    #[error("asset {0} is not accepted")]
+    AssetNotAccepted(String),
     #[error("parent of {vsize} vB above the limit of {max} vB")]
     ParentTooLarge { vsize: u64, max: u64 },
     #[error("market fee rate of {fee_rate} sat/vB above the limit of {max}")]

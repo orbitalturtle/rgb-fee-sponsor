@@ -24,6 +24,8 @@ pub struct FeeWallet {
     wallet: Wallet,
     online: Online,
     transport_endpoints: Vec<String>,
+    /// IDs of the assets accepted as payment
+    assets: Vec<String>,
 }
 
 impl FeeWallet {
@@ -32,14 +34,31 @@ impl FeeWallet {
             wallet,
             online,
             transport_endpoints,
+            assets: vec![],
         }
     }
 
-    /// Accept an asset as payment: import its contract once, so invoices can name it.
-    pub fn accept_asset(&self, contract_path: &str) -> Result<(), Error> {
-        Ok(self
+    /// Accept an asset as payment, to be called at each start. Imports its contract if the wallet
+    /// doesn't know it yet, so invoices can name it.
+    pub fn accept_asset(&mut self, asset_id: &str, contract_path: &str) -> Result<(), Error> {
+        match self
             .wallet
-            .import_contract(contract_path.to_string(), vec![])?)
+            .import_contract(contract_path.to_string(), vec![])
+        {
+            Ok(()) | Err(rgb_lib::Error::AssetAlreadyKnown { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        // fails if the contract was of another asset
+        self.wallet.get_asset_metadata(asset_id.to_string())?;
+        if !self.assets.iter().any(|a| a == asset_id) {
+            self.assets.push(asset_id.to_string());
+        }
+        Ok(())
+    }
+
+    /// IDs of the assets accepted as payment.
+    pub fn assets(&self) -> &[String] {
+        &self.assets
     }
 
     /// A fresh blinded invoice for at least `amount` of `asset_id`: rgb-lib NACKs less.
@@ -105,7 +124,12 @@ impl FeeWallet {
         let payable = transfer
             .expiration_timestamp
             .is_none_or(|expiry| now <= expiry.saturating_add(EXPIRY_MARGIN_SECS));
-        if payable || transfer.status != TransferStatus::WaitingCounterparty {
+        // we haven't accepted a payment that waits for its history to be safe either
+        let unaccepted = matches!(
+            transfer.status,
+            TransferStatus::WaitingCounterparty | TransferStatus::WaitingSafeHeight
+        );
+        if payable || !unaccepted {
             return Ok(false);
         }
         match self.wallet.fail_transfers(
@@ -118,6 +142,13 @@ impl FeeWallet {
             Err(rgb_lib::Error::CannotFailBatchTransfer) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Give up on an invoice that nobody has seen, which frees its UTXO slot.
+    pub fn withdraw(&mut self, transfer: &Transfer) -> Result<(), Error> {
+        self.wallet
+            .fail_transfers(self.online, Some(transfer.batch_transfer_idx), false, true)?;
+        Ok(())
     }
 
     /// The parent, once every recipient has ACKed and the proxy has released it.

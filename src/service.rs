@@ -1,0 +1,379 @@
+//! Runs the Fee Sponsor on a thread of its own and lets the API talk to it.
+//!
+//! A pass over the transfers can take long, so requests never wait for one if they can help it:
+//! everything but a new quote is answered from what the last pass published.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use tokio::{sync::oneshot, time::timeout};
+
+use crate::{Error, Quote, Report, Sponsor, pricing::MIN_PARENT_VSIZE};
+
+/// Requests that can wait for the sponsor.
+const MAX_WAITING: usize = 32;
+
+/// How long a quote request waits for the sponsor.
+const QUOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The least time between two passes, however often wallets notify.
+const MIN_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long to accept no quotes after one failed for a reason of our own.
+const RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// time between two passes over the transfers
+    pub poll: Duration,
+    /// time between two looks at the pool's coins. Each reads the node's whole UTXO set, which
+    /// holds up quotes and passes
+    pub refill: Duration,
+    /// how long finished transfers can still be looked up, in seconds
+    pub keep_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(10),
+            refill: Duration::from_secs(600),
+            keep_secs: 7 * 24 * 3600,
+        }
+    }
+}
+
+/// An asset accepted as payment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub asset_id: String,
+    /// the lowest and highest fee at the current fee rate
+    pub min_fee_amount: u64,
+    pub max_fee_amount: u64,
+}
+
+/// Why there is no quote.
+#[derive(Debug)]
+pub enum QuoteError {
+    Refused(Error),
+    /// too many requests are waiting
+    Busy,
+    /// the sponsor didn't answer in time, or has stopped
+    Unavailable,
+}
+
+enum Command {
+    Quote {
+        asset_id: String,
+        vsize: u64,
+        reply: oneshot::Sender<Result<Quote, Error>>,
+    },
+    Notify,
+}
+
+/// What the sponsor last published.
+#[derive(Default)]
+struct Published {
+    accepting_quotes: bool,
+    assets: Vec<Asset>,
+    max_vsize: u64,
+    reports: HashMap<String, Report>,
+}
+
+#[derive(Default)]
+struct Shared {
+    published: RwLock<Published>,
+    /// a notification is waiting: one is enough
+    notified: AtomicBool,
+}
+
+/// A handle to the running sponsor. It stops once every handle is dropped.
+#[derive(Clone)]
+pub struct Service {
+    commands: SyncSender<Command>,
+    shared: Arc<Shared>,
+}
+
+impl Service {
+    /// Run the sponsor. The thread gives it back once it stops.
+    pub fn start(sponsor: Sponsor, config: Config) -> (Self, JoinHandle<Sponsor>) {
+        let (service, commands) = Self::new();
+        let shared = service.shared.clone();
+        let thread = thread::spawn(move || run(sponsor, config, &commands, &shared));
+        (service, thread)
+    }
+
+    fn new() -> (Self, Receiver<Command>) {
+        let (commands, received) = sync_channel(MAX_WAITING);
+        let shared = Arc::default();
+        (Self { commands, shared }, received)
+    }
+
+    /// Whether a quote request can succeed. One for a large parent may still be refused, for lack of
+    /// a coin that large.
+    pub fn accepting_quotes(&self) -> bool {
+        self.shared.published.read().expect("lock").accepting_quotes
+    }
+
+    /// The accepted assets, and the largest parent to quote for.
+    pub fn assets(&self) -> (Vec<Asset>, u64) {
+        let published = self.shared.published.read().expect("lock");
+        (published.assets.clone(), published.max_vsize)
+    }
+
+    /// Where a transfer is. `None` if we don't know the quote.
+    pub fn report(&self, quote_id: &str) -> Option<Report> {
+        let published = self.shared.published.read().expect("lock");
+        published.reports.get(quote_id).cloned()
+    }
+
+    /// Start the next pass early, since the payment for a quote has been posted. Returns whether we
+    /// know the quote.
+    pub fn notify(&self, quote_id: &str) -> bool {
+        let Some(report) = self.report(quote_id) else {
+            return false;
+        };
+        let waiting = matches!(report.state, "quoted" | "received" | "acked" | "released");
+        if waiting && !self.shared.notified.swap(true, Ordering::SeqCst) {
+            // if the queue is full, the next pass is the regular one
+            if self.commands.try_send(Command::Notify).is_err() {
+                self.shared.notified.store(false, Ordering::SeqCst);
+            }
+        }
+        true
+    }
+
+    pub async fn quote(&self, asset_id: &str, vsize: u64) -> Result<Quote, QuoteError> {
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Quote {
+            asset_id: asset_id.to_string(),
+            vsize,
+            reply,
+        };
+        self.commands.try_send(command).map_err(|e| match e {
+            TrySendError::Full(_) => QuoteError::Busy,
+            TrySendError::Disconnected(_) => QuoteError::Unavailable,
+        })?;
+        match timeout(QUOTE_TIMEOUT, answer).await {
+            Ok(Ok(quoted)) => quoted.map_err(QuoteError::Refused),
+            Ok(Err(_)) | Err(_) => Err(QuoteError::Unavailable),
+        }
+    }
+}
+
+/// Accept no more quotes once the thread ends, even by a panic.
+struct Closing<'a>(&'a Shared);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut published) = self.0.published.write() {
+            published.accepting_quotes = false;
+        }
+    }
+}
+
+fn run(
+    mut sponsor: Sponsor,
+    config: Config,
+    commands: &Receiver<Command>,
+    shared: &Shared,
+) -> Sponsor {
+    let _closing = Closing(shared);
+    let mut next_refill = Instant::now();
+    let mut out_of_coins = false;
+    let mut next_pass = Instant::now();
+    let mut last_pass = Instant::now();
+    // when we last couldn't quote, e.g. because the RGB wallet has no UTXO slot free
+    let mut last_trouble: Option<Instant> = None;
+    loop {
+        if Instant::now() >= next_pass {
+            // while a split waits for a block this is quick, and its coins are needed soon
+            let splitting = sponsor.pool().is_splitting();
+            // new coins may have confirmed since the last listing
+            let early = out_of_coins && sponsor.pool().can_list();
+            if splitting || early || Instant::now() >= next_refill {
+                let refilled = sponsor.refill_pool();
+                if let Err(e) = &refilled {
+                    log::warn!("refilling the pool: {e}");
+                }
+                next_refill = Instant::now() + config.refill;
+            }
+            // a payment posted from here on may be missed by this pass
+            shared.notified.store(false, Ordering::SeqCst);
+            let passed = sponsor.tick();
+            match &passed {
+                Ok(errors) => {
+                    for (id, e) in errors {
+                        log::warn!("transfer {id}: {e}");
+                    }
+                }
+                Err(e) => log::error!("no pass over the transfers: {e}"),
+            }
+            sponsor.forget_finished(config.keep_secs);
+            let ready = sponsor.check_ready(MIN_PARENT_VSIZE);
+            if let Err(e) = &ready {
+                log::warn!("accepting no quotes: {e}");
+            }
+            out_of_coins = matches!(ready, Err(Error::NoFunds(_)));
+            let trouble = last_trouble.is_some_and(|at| at.elapsed() < RETRY);
+            publish(
+                &sponsor,
+                passed.is_ok() && ready.is_ok() && !trouble,
+                shared,
+            );
+            last_pass = Instant::now();
+            next_pass = last_pass + config.poll;
+        }
+        match commands.recv_timeout(next_pass.saturating_duration_since(Instant::now())) {
+            Ok(Command::Quote {
+                asset_id,
+                vsize,
+                reply,
+            }) => {
+                // the wallet may have given up meanwhile
+                if reply.is_closed() {
+                    continue;
+                }
+                match quote(&mut sponsor, &asset_id, vsize) {
+                    Ok(quote) => {
+                        last_trouble = None;
+                        let id = quote.quote_id.clone();
+                        let report = sponsor.report(&id).expect("just quoted");
+                        let mut published = shared.published.write().expect("lock");
+                        published.reports.insert(id.clone(), report);
+                        drop(published);
+                        // too late: nobody has seen the invoice, so it can go at once
+                        if let Err(Ok(quote)) = reply.send(Ok(quote)) {
+                            log::warn!("quote {id} took too long");
+                            if let Err(e) = sponsor.withdraw(&quote) {
+                                log::warn!("withdrawing quote {id}: {e}");
+                            }
+                            let mut published = shared.published.write().expect("lock");
+                            published.reports.remove(&id);
+                        }
+                    }
+                    Err(e) => {
+                        log::info!("no quote: {e}");
+                        if matches!(e, Error::Rgb(_) | Error::Rpc(_)) {
+                            last_trouble = Some(Instant::now());
+                            shared.published.write().expect("lock").accepting_quotes = false;
+                        }
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Ok(Command::Notify) => next_pass = next_pass.min(last_pass + MIN_PAUSE),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return sponsor,
+        }
+    }
+}
+
+fn quote(sponsor: &mut Sponsor, asset_id: &str, vsize: u64) -> Result<Quote, Error> {
+    sponsor.check_request(asset_id, vsize)?;
+    // or each request would read the node's whole UTXO set while the pool is empty
+    sponsor.check_ready(vsize)?;
+    sponsor.quote(asset_id, vsize)
+}
+
+fn publish(sponsor: &Sponsor, accepting_quotes: bool, shared: &Shared) {
+    let pricing = sponsor.pricing();
+    let max_vsize = pricing.max_vsize();
+    let assets = sponsor.assets().iter().map(|asset_id| Asset {
+        asset_id: asset_id.clone(),
+        min_fee_amount: pricing.asset_fee(MIN_PARENT_VSIZE),
+        max_fee_amount: pricing.asset_fee(max_vsize),
+    });
+    let published = Published {
+        accepting_quotes,
+        assets: assets.collect(),
+        max_vsize,
+        reports: sponsor.reports(),
+    };
+    *shared.published.write().expect("lock") = published;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A service whose sponsor only answers quote requests, with `answer`.
+    pub(crate) fn fake(
+        reports: HashMap<String, Report>,
+        answer: impl Fn(&str, u64) -> Result<Quote, Error> + Send + 'static,
+    ) -> Service {
+        let (service, commands) = Service::new();
+        *service.shared.published.write().unwrap() = Published {
+            accepting_quotes: true,
+            assets: vec![Asset {
+                asset_id: "rgb:usdt".to_string(),
+                min_fee_amount: 450,
+                max_fee_amount: 2_320,
+            }],
+            max_vsize: 1_000,
+            reports,
+        };
+        thread::spawn(move || {
+            for command in commands {
+                if let Command::Quote {
+                    asset_id,
+                    vsize,
+                    reply,
+                } = command
+                {
+                    let _ = reply.send(answer(&asset_id, vsize));
+                }
+            }
+        });
+        service
+    }
+
+    fn report(state: &'static str) -> Report {
+        Report {
+            state,
+            txid: None,
+            child_txid: None,
+            fee_rate: None,
+            confirmations: None,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn notifications_are_merged() {
+        let (service, commands) = Service::new();
+        let reports = [("open", "quoted"), ("done", "settled")];
+        service.shared.published.write().unwrap().reports =
+            reports.map(|(id, s)| (id.to_string(), report(s))).into();
+        assert!(!service.notify("unknown"));
+        assert!(service.notify("done"));
+        assert!(commands.try_recv().is_err());
+        for _ in 0..100 {
+            assert!(service.notify("open"));
+        }
+        assert!(matches!(commands.try_recv(), Ok(Command::Notify)));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn quote_requests_beyond_the_queue_are_refused() {
+        let (service, commands) = Service::new();
+        for _ in 0..MAX_WAITING {
+            service.commands.try_send(Command::Notify).unwrap();
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let busy = rt.block_on(service.quote("rgb:usdt", 300));
+        assert!(matches!(busy, Err(QuoteError::Busy)));
+        drop(commands);
+        let stopped = rt.block_on(service.quote("rgb:usdt", 300));
+        assert!(matches!(stopped, Err(QuoteError::Unavailable)));
+    }
+}
