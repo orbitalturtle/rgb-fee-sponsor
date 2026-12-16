@@ -23,11 +23,6 @@ output and a pool UTXO and pays for both.
 Not yet (later build-plan steps): fee bumping, the broadcast deadline, eviction resubmit, pool
 fan-out, HTTP API, persistence, market fee rate and asset price.
 
-Still to do for quotes nobody pays:
-
-- Step 2, deadline handling: expire them (rgb-lib's `fail_transfers`), which also frees their UTXO
-  slots. Until then they stay `Quoted`.
-
 Still to do after submitting:
 
 - Step 2, broadcast deadline: if the package confirms only after rgb-lib's deadline, the RGB wallet
@@ -57,3 +52,6 @@ Needs Rust 1.94 and Docker. The stack uses ports 28443, 60001 and 3100.
 cargo test
 ./regtest.sh stop
 ```
+
+`cargo test -- --ignored` runs the expiry test, which takes over 5 minutes: rgb-lib waits that long
+after an invoice expires before it lets go of it.

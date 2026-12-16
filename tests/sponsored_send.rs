@@ -253,6 +253,10 @@ fn world_on(sponsor_node: BitcoindRpc) -> World {
 }
 
 fn world_with_empty_pool(sponsor_node: BitcoindRpc) -> World {
+    world_with_ttl(sponsor_node, 7_200)
+}
+
+fn world_with_ttl(sponsor_node: BitcoindRpc, quote_ttl_secs: u64) -> World {
     let sender = Party::funded();
     let asset_id = sender
         .wallet
@@ -288,7 +292,7 @@ fn world_with_empty_pool(sponsor_node: BitcoindRpc) -> World {
     } = fee_party;
     let mut sponsor = Sponsor::new(
         PRICING,
-        7_200,
+        quote_ttl_secs,
         FeeWallet::new(wallet, online, vec![PROXY.to_string()]),
         pool,
         sponsor_node,
@@ -722,4 +726,46 @@ fn refresh_failure_is_reported() {
     run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Submitted { .. })
     });
+}
+
+#[test]
+#[ignore = "takes over 5 minutes"]
+fn unpaid_quotes_expire_and_free_their_slots() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_ttl(node(), 60);
+    // ask for quotes until the wallet has no room for another invoice
+    let mut quotes = vec![];
+    let full = loop {
+        match w.sponsor.quote(&w.asset_id, 300) {
+            Ok(quote) => quotes.push(quote),
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(
+            full,
+            Error::Rgb(rgb_lib::Error::InsufficientAllocationSlots)
+        ),
+        "{full:?}"
+    );
+    let state = |w: &World, q: &Quote| w.sponsor.status(&q.quote_id).unwrap().clone();
+
+    // expired on our clock, but the proxy may still take a payment
+    let last_expiry = quotes.last().unwrap().expires_at;
+    while now() <= last_expiry + 5 {
+        sleep(Duration::from_secs(1));
+    }
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(quotes.iter().all(|q| state(&w, q) == TransferState::Quoted));
+
+    while now() <= last_expiry + 305 {
+        sleep(Duration::from_secs(1));
+    }
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(
+        quotes
+            .iter()
+            .all(|q| state(&w, q) == TransferState::Expired)
+    );
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
 }

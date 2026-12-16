@@ -39,16 +39,16 @@ pub struct Quote {
     pub expires_at: u64,
 }
 
-/// Where a sponsored transfer is. PoC subset of the design's states: the deadline and bumping
-/// come in step 2.
+/// Where a sponsored transfer is. PoC subset of the design's states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferState {
     /// waiting for the payment and the released parent
     Quoted,
     /// rgb-lib failed the transfer: we refused the payment (e.g. underpaid, wrong asset, invalid
-    /// consignment), or its deadline passed before we submitted the parent, e.g. waiting for
-    /// another recipient
+    /// consignment), or another recipient didn't accept theirs in time
     Failed,
+    /// nobody paid before the quote expired
+    Expired,
     /// the released parent failed a check: not paid for
     Unpaid(String),
     Submitted {
@@ -189,7 +189,8 @@ impl Sponsor {
                     return Ok(Some(TransferState::Failed));
                 }
                 let Some(parent) = self.wallet.released_parent(id)? else {
-                    return Ok(None);
+                    let expired = self.wallet.expire(&transfer, now())?;
+                    return Ok(expired.then_some(TransferState::Expired));
                 };
                 let inputs = parent
                     .input
@@ -231,9 +232,10 @@ impl Sponsor {
                     child_txid,
                 }))
             }
-            TransferState::Failed | TransferState::Unpaid(_) | TransferState::Settled { .. } => {
-                Ok(None)
-            }
+            TransferState::Failed
+            | TransferState::Expired
+            | TransferState::Unpaid(_)
+            | TransferState::Settled { .. } => Ok(None),
         }
     }
 

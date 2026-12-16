@@ -13,6 +13,10 @@ use rgb_lib::{
 
 use crate::{Error, validator::Received};
 
+/// How long after its expiry rgb-lib lets go of an unpaid invoice: the proxy's clock may be behind
+/// ours, and it accepts payments until then.
+const EXPIRY_MARGIN_SECS: u64 = 300;
+
 /// Confirmations the fee allocation needs before it counts as settled.
 const MIN_CONFIRMATIONS: u8 = 1;
 
@@ -92,6 +96,28 @@ impl FeeWallet {
             .list_transfers(AssetFilter::Id(asset_id.to_string()), TransferScope::All)?
             .into_iter()
             .find(|t| t.recipient_id.as_deref() == Some(recipient_id)))
+    }
+
+    /// Give up on the invoice of `transfer` if nobody can pay it any more, which frees its UTXO slot.
+    /// Returns whether it did: if not, e.g. because the proxy doesn't answer, try again later.
+    pub fn expire(&mut self, transfer: &Transfer, now: u64) -> Result<bool, Error> {
+        // rgb-lib would also fail an invoice that can still be paid: never ask it to
+        let payable = transfer
+            .expiration_timestamp
+            .is_none_or(|expiry| now <= expiry.saturating_add(EXPIRY_MARGIN_SECS));
+        if payable || transfer.status != TransferStatus::WaitingCounterparty {
+            return Ok(false);
+        }
+        match self.wallet.fail_transfers(
+            self.online,
+            Some(transfer.batch_transfer_idx),
+            false,
+            true,
+        ) {
+            Ok(_) => Ok(true),
+            Err(rgb_lib::Error::CannotFailBatchTransfer) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The parent, once every recipient has ACKed and the proxy has released it.
