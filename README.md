@@ -14,14 +14,14 @@ output and a pool UTXO and pays for both.
 | `pricing` | Package price: (parent + child vsize) × fee rate, in the asset |
 | `validator` | Checks on the released parent before any BTC is spent (pure) |
 | `fee_wallet` | The RGB wallet: per-quote AtLeast invoices, refresh, released parent |
-| `pool` | Confirmed BTC UTXOs that fund children |
+| `pool` | Confirmed BTC UTXOs that fund children, split from larger ones ahead of time |
 | `child` | Builds and signs the v3 child |
 | `rpc` | Client of a Bitcoin Core 29+ node with `-txindex`: `gettxout`, `submitpackage`, `scantxoutset` |
 | `sponsor` | The loop: quote → check → fund and submit → confirmed → settled |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
 
-Not yet (later build-plan steps): fee bumping, eviction resubmit, pool
-fan-out, HTTP API, persistence, market fee rate and asset price.
+Not yet (later build-plan steps): fee bumping, eviction resubmit, HTTP
+API, persistence, market fee rate and asset price.
 
 Still to do after submitting:
 
@@ -36,8 +36,6 @@ Still to do for the checks on the parent:
 
 Parent size limit (`max_parent_vsize`, 1,000 vB in the tests), still to do:
 
-- Step 2, funding pool: derive the limit from the pool's UTXO sizes and the fee rate, and check
-  that a large enough UTXO is free before quoting.
 - Step 6, testnet pilot: replace 1,000 vB, a starting guess, with a limit based on real transfer
   sizes.
 

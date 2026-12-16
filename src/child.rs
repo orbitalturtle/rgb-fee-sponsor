@@ -1,11 +1,7 @@
 //! The child: spends the parent's P2A output and one pool UTXO, and pays for the whole package.
 
 use rgb_lib::bitcoin::{
-    Amount, EcdsaSighashType, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    absolute::LockTime,
-    ecdsa,
-    secp256k1::{Message, Secp256k1},
-    sighash::SighashCache,
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, absolute::LockTime,
     transaction::Version,
 };
 
@@ -48,17 +44,10 @@ pub fn build_child(
         ],
         output: vec![TxOut {
             value: change,
-            script_pubkey: pool_script.clone(),
+            script_pubkey: pool_script,
         }],
     };
-    let sighash = SighashCache::new(&child)
-        .p2wpkh_signature_hash(1, &pool_script, coin.value, EcdsaSighashType::All)
-        .map_err(|e| Error::Child(e.to_string()))?;
-    let signature = ecdsa::Signature {
-        signature: Secp256k1::new().sign_ecdsa(&Message::from(sighash), &pool.secret),
-        sighash_type: EcdsaSighashType::All,
-    };
-    child.input[1].witness = Witness::p2wpkh(&signature, &pool.public.0);
+    child.input[1].witness = pool.sign(&child, 1, coin);
     Ok(child)
 }
 
@@ -67,11 +56,15 @@ mod tests {
     use rgb_lib::bitcoin::{Network, hashes::Hash};
 
     use super::*;
-    use crate::pricing::CHILD_VSIZE;
+    use crate::{pool::Target, pricing::CHILD_VSIZE};
 
     #[test]
     fn pays_the_fee_within_the_priced_size() {
-        let pool = Pool::from_seed(b"pool", Network::Regtest);
+        let target = Target {
+            coins: 1,
+            coin_value: Amount::from_sat(10_000),
+        };
+        let pool = Pool::from_seed(b"pool", Network::Regtest, target);
         let parent = Transaction {
             version: Version(3),
             lock_time: LockTime::ZERO,

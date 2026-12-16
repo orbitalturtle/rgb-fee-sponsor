@@ -129,14 +129,27 @@ impl Sponsor {
         &mut self.wallet
     }
 
-    pub fn pool(&self) -> &Pool {
-        &self.pool
+    pub fn pool(&mut self) -> &mut Pool {
+        &mut self.pool
+    }
+
+    /// Split a large coin of the pool if it runs out of coins, to be called now and then: it reads
+    /// the node's whole UTXO set.
+    pub fn refill_pool(&mut self) -> Result<Option<Txid>, Error> {
+        self.pool.refill(&self.bitcoind_rpc, self.pricing.fee_rate)
     }
 
     /// Quote the fee for a parent of `parent_vsize`. The sender's wallet gets the size by building
     /// the send without signing, saving or reserving anything (`send_begin` with `dry_run`).
+    ///
+    /// Fails if the pool has no coin free that could pay for it now. The coin isn't reserved, or
+    /// quotes that nobody pays would use up the pool.
     pub fn quote(&mut self, asset_id: &str, parent_vsize: u64) -> Result<Quote, Error> {
         self.pricing.check_parent_vsize(parent_vsize)?;
+        let coin_value = self.coin_value(parent_vsize);
+        if !self.pool.has_coin(&self.bitcoind_rpc, coin_value)? {
+            return Err(Error::NoFunds(coin_value.to_sat()));
+        }
         let fee_amount = self.pricing.asset_fee(parent_vsize);
         let quoted_at = now();
         let expires_at = quoted_at + self.quote_ttl_secs;
@@ -278,11 +291,19 @@ impl Sponsor {
         Ok(submitted)
     }
 
+    /// What a coin must be worth to pay for a parent of `parent_vsize` and leave some change.
+    fn coin_value(&self, parent_vsize: u64) -> Amount {
+        Amount::from_sat(
+            self.pricing
+                .package_sats(parent_vsize)
+                .saturating_add(1_000),
+        )
+    }
+
     fn fund_and_submit(&mut self, id: &str, parent: &Transaction) -> Result<TransferState, Error> {
         let fee = Amount::from_sat(self.pricing.package_sats(parent.vsize() as u64));
-        let coin = self
-            .pool
-            .take(&self.bitcoind_rpc, fee + Amount::from_sat(1_000))?;
+        let coin_value = self.coin_value(parent.vsize() as u64);
+        let coin = self.pool.take(&self.bitcoind_rpc, coin_value)?;
         let child = match build_child(parent, &coin, &self.pool, fee) {
             Ok(child) => child,
             Err(e) => {

@@ -85,6 +85,11 @@ impl BitcoindRpc {
         Ok(())
     }
 
+    pub fn send_raw_transaction(&self, tx: &Transaction) -> Result<(), Error> {
+        self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
+        Ok(())
+    }
+
     /// Confirmations of a TX: `None` if unknown, 0 if in the mempool.
     pub fn tx_confirmations(&self, txid: &Txid) -> Result<Option<u64>, Error> {
         match self.call("getrawtransaction", json!([txid.to_string(), true])) {

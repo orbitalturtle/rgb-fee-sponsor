@@ -18,13 +18,13 @@ use rgb_fee_sponsor::{
     Error, Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
-    pool::Pool,
+    pool::{Coin, Pool, Target},
     pricing::Pricing,
     rpc::BitcoindRpc,
 };
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
-    bitcoin::{Network, Psbt, Txid},
+    bitcoin::{Amount, Network, Psbt, Txid},
     keys::{WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient,
@@ -44,6 +44,11 @@ const PRICING: Pricing = Pricing {
     fee_rate: 2,
     units_per_sat: (1, 1),
     max_parent_vsize: 1_000,
+};
+
+const TARGET: Target = Target {
+    coins: 4,
+    coin_value: Amount::from_sat(10_000),
 };
 
 // the tests share one chain: one at a time
@@ -244,7 +249,7 @@ fn world() -> World {
 }
 
 fn world_on(sponsor_node: BitcoindRpc) -> World {
-    let w = world_with_empty_pool(sponsor_node);
+    let mut w = world_with_empty_pool(sponsor_node);
     for _ in 0..3 {
         send_btc(&w.sponsor.pool().address().to_string(), 0.001);
     }
@@ -287,6 +292,7 @@ fn world_with_times(
     let pool = Pool::from_seed(
         fee_party._dir.path().to_string_lossy().as_bytes(),
         Network::Regtest,
+        TARGET,
     );
     let Party {
         _dir: fee_dir,
@@ -319,6 +325,39 @@ fn world_with_times(
         sponsor,
         asset_id,
         _fee_dir: fee_dir,
+    }
+}
+
+impl World {
+    /// Another sender, with an asset of its own that the Fee Sponsor accepts.
+    fn add_sender(&mut self) -> (Party, String) {
+        let sender = Party::funded();
+        let asset_id = sender
+            .wallet
+            .issue_asset_nia("OTHER".into(), "Other".into(), 0, vec![ISSUED])
+            .unwrap()
+            .asset_id;
+        let contracts = TempDir::new().unwrap();
+        let contract = sender
+            .wallet
+            .export_contract(
+                asset_id.clone(),
+                contracts.path().to_string_lossy().into_owned(),
+            )
+            .unwrap();
+        self.sponsor.wallet().accept_asset(&contract).unwrap();
+        (sender, asset_id)
+    }
+
+    /// Reserve every coin of the pool, so that it has no funds left.
+    fn drain_pool(&mut self) -> Vec<Coin> {
+        let pool = self.sponsor.pool();
+        std::iter::from_fn(|| match pool.take(&node(), Amount::ONE_SAT) {
+            Ok(coin) => Some(coin),
+            Err(Error::NoFunds(_)) => None,
+            Err(e) => panic!("{e}"),
+        })
+        .collect()
     }
 }
 
@@ -502,25 +541,11 @@ fn oversized_quote_request_issues_no_invoice() {
 #[test]
 fn stuck_quote_does_not_hold_up_others() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut w = world_with_empty_pool(node());
+    let mut w = world();
     let pool_address = w.sponsor.pool().address().to_string();
 
-    // a second sender with an asset of its own, whose parent is larger: it has one more output
-    let mut other = Party::funded();
-    let other_asset = other
-        .wallet
-        .issue_asset_nia("OTHER".into(), "Other".into(), 0, vec![ISSUED])
-        .unwrap()
-        .asset_id;
-    let contracts = TempDir::new().unwrap();
-    let contract = other
-        .wallet
-        .export_contract(
-            other_asset.clone(),
-            contracts.path().to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    w.sponsor.wallet().accept_asset(&contract).unwrap();
+    // a second sender, whose parent is larger: it has one more output
+    let (mut other, other_asset) = w.add_sender();
     let to_new_output = w
         .bob
         .wallet
@@ -559,7 +584,8 @@ fn stuck_quote_does_not_hold_up_others() {
     w.sender
         .send(&w.asset_id, vec![small, sponsor_recipient(&fine).unwrap()]);
 
-    // with no coin in the pool, both fail to advance
+    // with no coin left in the pool, both fail to advance
+    w.drain_pool();
     let no_funds = |e: Option<&Error>| matches!(e, Some(Error::NoFunds(_)));
     wait_for("both lack funds", || {
         w.bob.refresh();
@@ -746,6 +772,8 @@ fn refresh_failure_is_reported() {
 fn unpaid_quotes_expire_and_free_their_slots() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world_with_times(node(), 60, SUBMIT_WINDOW_SECS);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
     // ask for quotes until the wallet has no room for another invoice
     let mut quotes = vec![];
     let full = loop {
@@ -787,6 +815,8 @@ fn unpaid_quotes_expire_and_free_their_slots() {
 fn package_is_not_submitted_too_late() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world_with_times(node(), 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
     let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
     let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
     let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
@@ -796,13 +826,13 @@ fn package_is_not_submitted_too_late() {
         vec![to_bob, sponsor_recipient(&quote).unwrap()],
     );
     // paid and released, but the pool is empty until it's too late
+    let coins = w.drain_pool();
     wait_for("out of funds", || {
         w.bob.refresh();
         let errors = w.sponsor.tick().unwrap();
         matches!(errors.get(&quote.quote_id), Some(Error::NoFunds(_)))
     });
-    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
-    mine(1);
+    coins.iter().for_each(|c| w.sponsor.pool().release(c));
     while now() <= quoted_at + 61 {
         sleep(Duration::from_secs(1));
     }
@@ -848,4 +878,118 @@ fn unconfirmed_input_is_waited_for() {
         matches!(s, TransferState::Submitted { .. })
     });
     assert!(in_mempool(&txid));
+}
+
+#[test]
+fn concurrent_transfers_each_get_a_coin() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    assert!(matches!(
+        w.sponsor.quote(&w.asset_id, 300),
+        Err(Error::NoFunds(_))
+    ));
+
+    // one large coin becomes enough coins for all
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let fan_out = w.sponsor.refill_pool().unwrap().unwrap();
+    assert!(in_mempool(&fan_out));
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+    // not before it confirms
+    assert!(matches!(
+        w.sponsor.quote(&w.asset_id, 300),
+        Err(Error::NoFunds(_))
+    ));
+    mine(1);
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+
+    let mut quotes = vec![];
+    for _ in 0..3 {
+        let (mut sender, asset_id) = w.add_sender();
+        let invoice = w
+            .bob
+            .wallet
+            .blind_receive(
+                Some(w.bob.online),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                now() + 86_400,
+                vec![PROXY.to_string()],
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        let to_bob = blind_recipient(&invoice, TO_BOB);
+        let vsize = dry_run_vsize(&mut sender, &asset_id, vec![to_bob.clone()]);
+        let quote = w.sponsor.quote(&asset_id, vsize).unwrap();
+        sender.send(&asset_id, vec![to_bob, sponsor_recipient(&quote).unwrap()]);
+        quotes.push(quote);
+    }
+
+    // all are in the mempool at once, then settle together
+    for quote in &quotes {
+        run_until(&mut w, quote, |s| {
+            matches!(s, TransferState::Submitted { .. })
+        });
+    }
+    let mempool = node().call("getrawmempool", json!([])).unwrap();
+    assert_eq!(mempool.as_array().unwrap().len(), 6);
+    mine(1);
+    for quote in &quotes {
+        run_until(&mut w, quote, |s| {
+            matches!(s, TransferState::Settled { .. })
+        });
+    }
+}
+
+#[test]
+fn stuck_pool_split_is_replaced() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let pool = w.sponsor.pool();
+    send_btc(&pool.address().to_string(), 0.00033);
+    mine(1);
+    let first = pool.refill(&node(), 2).unwrap().unwrap();
+    assert_eq!(pool.refill(&node(), 2).unwrap(), None);
+    // the higher fee leaves enough for 2 coins instead of 3
+    let raised = pool.refill(&node(), 20).unwrap().unwrap();
+    assert!(in_mempool(&raised) && !in_mempool(&first));
+    assert_eq!(pool.refill(&node(), 20).unwrap(), None);
+    mine(1);
+    assert_eq!(pool.refill(&node(), 20).unwrap(), None);
+    let coins = w.drain_pool();
+    let whole = coins.iter().filter(|c| c.value == TARGET.coin_value);
+    assert_eq!(whole.count(), 2);
+}
+
+#[test]
+fn refused_pool_split_holds_no_coin() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let pool = w.sponsor.pool();
+    send_btc(&pool.address().to_string(), 0.001);
+    mine(1);
+    // below what nodes relay
+    assert!(pool.refill(&node(), 0).is_err());
+    assert_eq!(w.drain_pool().len(), 1);
+}
+
+#[test]
+fn refused_raise_of_a_pool_split_is_tried_again() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let pool = w.sponsor.pool();
+    // just enough for 4 coins at 20 sat/vB
+    send_btc(&pool.address().to_string(), 0.00044720);
+    mine(1);
+    let first = pool.refill(&node(), 20).unwrap().unwrap();
+    // with 3 coins the TX is smaller, so at 21 sat/vB it pays less in total: nodes refuse it
+    for _ in 0..2 {
+        assert!(pool.refill(&node(), 21).is_err());
+        assert!(in_mempool(&first));
+    }
+    assert!(pool.refill(&node(), 30).unwrap().is_some());
+    assert!(!in_mempool(&first));
 }
