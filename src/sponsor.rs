@@ -60,13 +60,14 @@ pub enum TransferState {
         parent_txid: Txid,
         child_txid: Txid,
     },
+    /// `child_txid` is `None` if somebody else's child paid for the parent
     Confirmed {
         parent_txid: Txid,
-        child_txid: Txid,
+        child_txid: Option<Txid>,
     },
     Settled {
         parent_txid: Txid,
-        child_txid: Txid,
+        child_txid: Option<Txid>,
     },
 }
 
@@ -215,9 +216,32 @@ impl Sponsor {
                     return Ok(Some(TransferState::Failed));
                 }
                 let Some(parent) = self.wallet.released_parent(id)? else {
+                    // somebody else may have broadcast it before it was released to us
+                    if fee_wallet::is_accepted(&transfer)
+                        && let Some(parent_txid) = fee_wallet::received(&transfer).txid
+                        && let Some(1..) = self.bitcoind_rpc.tx_confirmations(&parent_txid)?
+                    {
+                        return Ok(Some(TransferState::Confirmed {
+                            parent_txid,
+                            child_txid: None,
+                        }));
+                    }
                     let expired = self.wallet.expire(&transfer, now())?;
                     return Ok(expired.then_some(TransferState::Expired));
                 };
+                // somebody else may have paid for it with a child of their own: we get our fee all
+                // the same once it confirms
+                let parent_txid = parent.compute_txid();
+                match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
+                    None => {}
+                    Some(0) => return Ok(None),
+                    Some(_) => {
+                        return Ok(Some(TransferState::Confirmed {
+                            parent_txid,
+                            child_txid: None,
+                        }));
+                    }
+                }
                 // past the broadcast deadline the others may have failed the transfer
                 if now() > self.quotes[id].submit_by {
                     return Ok(Some(TransferState::Expired));
@@ -238,6 +262,12 @@ impl Sponsor {
                     Ok(()) => {}
                     // may still confirm: check again at the next pass
                     Err(Reject::InputUnconfirmed(_)) => return Ok(None),
+                    // unless it is gone for good, somebody else may have just broadcast the parent,
+                    // which spends it
+                    Err(Reject::InputMissing(_)) => {
+                        let spent = self.bitcoind_rpc.double_spent_input(&parent)?;
+                        return Ok(spent.map(double_spent));
+                    }
                     Err(reject) => return Ok(Some(TransferState::Unpaid(reject.to_string()))),
                 }
                 self.fund_and_submit(id, &parent).map(Some)
@@ -246,10 +276,13 @@ impl Sponsor {
                 parent_txid,
                 child_txid,
             } => match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
-                Some(c) if c > 0 => Ok(Some(TransferState::Confirmed {
-                    parent_txid,
-                    child_txid,
-                })),
+                Some(c) if c > 0 => {
+                    let ours = self.bitcoind_rpc.tx_confirmations(&child_txid)?;
+                    Ok(Some(TransferState::Confirmed {
+                        parent_txid,
+                        child_txid: ours.map(|_| child_txid),
+                    }))
+                }
                 _ => Ok(None),
             },
             TransferState::Confirmed {
@@ -326,6 +359,10 @@ impl Sponsor {
             child_txid,
         })
     }
+}
+
+fn double_spent(input: usize) -> TransferState {
+    TransferState::Unpaid(Reject::InputMissing(input).to_string())
 }
 
 fn now() -> u64 {

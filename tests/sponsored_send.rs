@@ -16,6 +16,7 @@ use std::{
 
 use rgb_fee_sponsor::{
     Error, Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState,
+    child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Coin, Pool, Target},
@@ -24,7 +25,11 @@ use rgb_fee_sponsor::{
 };
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
-    bitcoin::{Amount, Network, Psbt, Txid},
+    bitcoin::{
+        Amount, Network, Psbt, TxOut, Txid,
+        consensus::encode::{deserialize_hex, serialize_hex},
+        transaction::Version,
+    },
     keys::{WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient,
@@ -329,6 +334,44 @@ fn world_with_times(
 }
 
 impl World {
+    /// Quote and send a sponsored transfer to Bob's first invoice.
+    fn sponsored_send(&mut self) -> (Quote, Txid) {
+        let to_bob = blind_recipient(&self.bob_invoice, TO_BOB);
+        let vsize = dry_run_vsize(&mut self.sender, &self.asset_id, vec![to_bob.clone()]);
+        let quote = self.sponsor.quote(&self.asset_id, vsize).unwrap();
+        let txid = self.sender.send(
+            &self.asset_id,
+            vec![to_bob, sponsor_recipient(&quote).unwrap()],
+        );
+        (quote, txid)
+    }
+
+    /// Like `sponsored_send`, but returns a TX of the sender's that spends the same input
+    /// elsewhere, as hex.
+    fn sponsored_send_with_conflict(&mut self) -> (Quote, String) {
+        let to_bob = blind_recipient(&self.bob_invoice, TO_BOB);
+        let vsize = dry_run_vsize(&mut self.sender, &self.asset_id, vec![to_bob.clone()]);
+        let quote = self.sponsor.quote(&self.asset_id, vsize).unwrap();
+        let recipients = vec![to_bob, sponsor_recipient(&quote).unwrap()];
+        let sender = &mut self.sender;
+        let psbt = sender.send_begin(&self.asset_id, recipients, false);
+
+        let mut conflict = Psbt::from_str(&psbt).unwrap();
+        let script_pubkey = self.sponsor.pool().address().script_pubkey();
+        conflict.unsigned_tx.version = Version::TWO;
+        conflict.unsigned_tx.output = vec![TxOut {
+            value: Amount::from_sat(500),
+            script_pubkey,
+        }];
+        conflict.outputs = vec![Default::default()];
+        let signed = sender.wallet.sign_psbt(conflict.to_string(), None).unwrap();
+        let conflict = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+
+        let signed = sender.wallet.sign_psbt(psbt, None).unwrap();
+        sender.wallet.send_end(sender.online, signed).unwrap();
+        (quote, serialize_hex(&conflict))
+    }
+
     /// Another sender, with an asset of its own that the Fee Sponsor accepts.
     fn add_sender(&mut self) -> (Party, String) {
         let sender = Party::funded();
@@ -992,4 +1035,153 @@ fn refused_raise_of_a_pool_split_is_tried_again() {
     }
     assert!(pool.refill(&node(), 30).unwrap().is_some());
     assert!(!in_mempool(&first));
+}
+
+#[test]
+fn parent_paid_by_somebody_else_settles() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut stranger = Pool::from_seed(&now().to_le_bytes(), Network::Regtest, TARGET);
+    send_btc(&stranger.address().to_string(), 0.001);
+    mine(1);
+    let (quote, txid) = w.sponsored_send();
+    let mut parent = None;
+    wait_for("parent released", || {
+        w.bob.refresh();
+        w.sponsor.wallet().refresh().unwrap();
+        parent = w.sponsor.wallet().released_parent(&quote.quote_id).unwrap();
+        parent.is_some()
+    });
+    let parent = parent.unwrap();
+    let coin = stranger.take(&node(), Amount::ONE_SAT).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    node().submit_package(&parent, &child).unwrap();
+
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Quoted
+    );
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert_eq!(
+        state,
+        TransferState::Settled {
+            parent_txid: txid,
+            child_txid: None
+        }
+    );
+    // and we kept our coins
+    assert_eq!(w.drain_pool().len(), 3);
+}
+
+#[test]
+fn parent_confirmed_before_its_release_to_us_settles() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut stranger = Pool::from_seed(&now().to_le_bytes(), Network::Regtest, TARGET);
+    send_btc(&stranger.address().to_string(), 0.001);
+    mine(1);
+    let (quote, txid) = w.sponsored_send();
+    // we accept first, so the parent is released to the recipient before us
+    wait_for("payment accepted", || {
+        assert!(w.sponsor.tick().unwrap().is_empty());
+        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
+        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+    });
+    let mut parent = None;
+    wait_for("parent released", || {
+        w.bob.refresh();
+        let id = w.bob_invoice.recipient_id.clone();
+        parent = w.bob.wallet.get_received_signed_tx(id).unwrap();
+        parent.is_some()
+    });
+    let parent = deserialize_hex(&parent.unwrap()).unwrap();
+    let coin = stranger.take(&node(), Amount::ONE_SAT).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    node().submit_package(&parent, &child).unwrap();
+    mine(1);
+    // until the indexer has the block, our wallet would still ask the proxy
+    sleep(Duration::from_secs(5));
+
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert_eq!(
+        state,
+        TransferState::Settled {
+            parent_txid: txid,
+            child_txid: None
+        }
+    );
+}
+
+#[test]
+fn parent_broadcast_during_the_checks_is_followed() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // while the flag is set, the node shows the parent's inputs as spent, but not the parent yet
+    let spent = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicBool::new(false));
+    let (flag, asked_flag) = (spent.clone(), asked.clone());
+    let mut w = world_on(node_behind(move |request, reply| {
+        let with_mempool = request.contains("gettxout\"") && request.contains("true]");
+        if !with_mempool || !flag.load(Ordering::SeqCst) {
+            return Some(reply);
+        }
+        asked_flag.store(true, Ordering::SeqCst);
+        Some(r#"{"result":null,"error":null}"#.to_string())
+    }));
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| {
+        assert_eq!(*s, TransferState::Quoted);
+        asked.load(Ordering::SeqCst)
+    });
+    spent.store(false, Ordering::SeqCst);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+}
+
+#[test]
+fn parent_double_spent_before_submitting_is_not_paid() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, conflict) = w.sponsored_send_with_conflict();
+    let coins = w.drain_pool();
+    wait_for("out of funds", || {
+        w.bob.refresh();
+        let errors = w.sponsor.tick().unwrap();
+        matches!(errors.get(&quote.quote_id), Some(Error::NoFunds(_)))
+    });
+    coins.iter().for_each(|c| w.sponsor.pool().release(c));
+
+    // in the mempool it can still be replaced
+    node()
+        .call("sendrawtransaction", json!([conflict]))
+        .unwrap();
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let state = |w: &World| w.sponsor.status(&quote.quote_id).unwrap().clone();
+    assert_eq!(state(&w), TransferState::Quoted);
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        state(&w),
+        TransferState::Unpaid("input 0 spent or unknown".to_string())
+    );
+}
+
+#[test]
+fn tx_is_not_unknown_while_the_node_indexes() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let unknown = Txid::from_str(&"ab".repeat(32)).unwrap();
+    assert_eq!(node().tx_confirmations(&unknown).unwrap(), None);
+    let indexing = node_behind(|_, reply| {
+        let done = "Use gettransaction for wallet transactions.";
+        assert!(reply.contains(done), "{reply}");
+        let busy = "Blockchain transactions are still in the process of being indexed.";
+        Some(reply.replace(done, busy))
+    });
+    assert!(indexing.tx_confirmations(&unknown).is_err());
 }

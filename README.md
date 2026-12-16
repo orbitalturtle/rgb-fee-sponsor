@@ -29,11 +29,6 @@ Still to do after submitting:
   after the quote), the RGB wallet has already failed the transfer. The Fee Sponsor then paid the
   Bitcoin fee but its wallet doesn't show the asset, and the quote stays `Confirmed`.
 
-Still to do for the checks on the parent:
-
-- Step 2: if somebody else broadcasts the parent with a child of their own, the quote also ends as
-  `Unpaid`, although the Fee Sponsor gets its asset. Follow the parent instead.
-
 Parent size limit (`max_parent_vsize`, 1,000 vB in the tests), still to do:
 
 - Step 6, testnet pilot: replace 1,000 vB, a starting guess, with a limit based on real transfer

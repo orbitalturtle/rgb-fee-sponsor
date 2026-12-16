@@ -73,6 +73,28 @@ impl BitcoindRpc {
         }))
     }
 
+    /// The first input of `tx` that another TX has spent in a block, so that `tx` can't confirm any
+    /// more.
+    pub fn double_spent_input(&self, tx: &Transaction) -> Result<Option<usize>, Error> {
+        for (i, input) in tx.input.iter().enumerate() {
+            let outpoint = &input.previous_output;
+            let unspent = self.call(
+                "gettxout",
+                json!([outpoint.txid.to_string(), outpoint.vout, false]),
+            )?;
+            if !unspent.is_null() {
+                continue;
+            }
+            // either spent or not confirmed yet. If it is spent, by `tx` itself?
+            let created = self.tx_confirmations(&outpoint.txid)?;
+            if created.is_some_and(|c| c > 0) {
+                let confirmed = self.tx_confirmations(&tx.compute_txid())?;
+                return Ok(confirmed.is_none_or(|c| c == 0).then_some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// Submit a parent and its child as one package.
     pub fn submit_package(&self, parent: &Transaction, child: &Transaction) -> Result<(), Error> {
         let res = self.call(
@@ -90,11 +112,14 @@ impl BitcoindRpc {
         Ok(())
     }
 
-    /// Confirmations of a TX: `None` if unknown, 0 if in the mempool.
+    /// Confirmations of a TX: `None` if unknown, 0 if in the mempool. Fails while the node is still
+    /// indexing blocks, since the TX may be in one of them.
     pub fn tx_confirmations(&self, txid: &Txid) -> Result<Option<u64>, Error> {
         match self.call("getrawtransaction", json!([txid.to_string(), true])) {
             Ok(res) => Ok(Some(res["confirmations"].as_u64().unwrap_or(0))),
-            Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(None),
+            Err(Error::Rpc(e)) if e.contains("\"code\":-5,") && !e.contains("being indexed") => {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }

@@ -153,6 +153,16 @@ pub fn is_failed(transfer: &Transfer) -> bool {
     transfer.status == TransferStatus::Failed
 }
 
+/// Whether we have accepted the payment, and the transfer hasn't failed.
+pub fn is_accepted(transfer: &Transfer) -> bool {
+    matches!(
+        transfer.status,
+        TransferStatus::WaitingBroadcast
+            | TransferStatus::WaitingConfirmations
+            | TransferStatus::Settled
+    )
+}
+
 pub fn is_settled(transfer: &Transfer) -> bool {
     transfer.status == TransferStatus::Settled
 }
