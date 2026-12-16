@@ -9,6 +9,8 @@ pub enum Error {
     NoFunds(u64),
     #[error("parent of {vsize} vB above the limit of {max} vB")]
     ParentTooLarge { vsize: u64, max: u64 },
+    #[error("market fee rate of {fee_rate} sat/vB above the limit of {max}")]
+    FeeRateTooHigh { fee_rate: u64, max: u64 },
     #[error("unknown quote {0}")]
     UnknownQuote(String),
     #[error("the quote's {0} does not match its invoice")]

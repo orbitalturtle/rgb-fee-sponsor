@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, sleep},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,7 +20,7 @@ use rgb_fee_sponsor::{
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Coin, Pool, Target},
-    pricing::Pricing,
+    pricing::{Pricing, package_sats},
     rpc::BitcoindRpc,
 };
 use rgb_lib::{
@@ -47,6 +47,7 @@ const ISSUED: u64 = 10_000;
 const TO_BOB: u64 = 1_000;
 const PRICING: Pricing = Pricing {
     fee_rate: 2,
+    max_fee_rate: 20,
     units_per_sat: (1, 1),
     max_parent_vsize: 1_000,
 };
@@ -395,11 +396,13 @@ impl World {
     /// Reserve every coin of the pool, so that it has no funds left.
     fn drain_pool(&mut self) -> Vec<Coin> {
         let pool = self.sponsor.pool();
-        std::iter::from_fn(|| match pool.take(&node(), Amount::ONE_SAT) {
-            Ok(coin) => Some(coin),
-            Err(Error::NoFunds(_)) => None,
-            Err(e) => panic!("{e}"),
-        })
+        std::iter::from_fn(
+            || match pool.take(&node(), Amount::ONE_SAT, Amount::ONE_SAT) {
+                Ok(coin) => Some(coin),
+                Err(Error::NoFunds(_)) => None,
+                Err(e) => panic!("{e}"),
+            },
+        )
         .collect()
     }
 }
@@ -637,7 +640,7 @@ fn stuck_quote_does_not_hold_up_others() {
     });
 
     // one coin, enough for the small parent only: it settles while the large one keeps failing
-    let coin = PRICING.package_sats(small_vsize) + 1_000;
+    let coin = package_sats(PRICING.fee_rate, small_vsize) + 1_000;
     send_btc(&pool_address, coin as f64 / 100_000_000.0);
     mine(1);
     run_until(&mut w, &fine, |s| {
@@ -1037,6 +1040,89 @@ fn refused_raise_of_a_pool_split_is_tried_again() {
     assert!(!in_mempool(&first));
 }
 
+fn child_of(state: &TransferState) -> Txid {
+    match state {
+        TransferState::Submitted { child_txid, .. } => *child_txid,
+        state => panic!("not submitted: {state:?}"),
+    }
+}
+
+#[test]
+fn fee_is_raised_when_the_market_rises() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, txid) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    let mut child = child_of(&state);
+
+    let fee_rate_of = |child: &Txid| {
+        let entry = |txid: &Txid| {
+            node()
+                .call("getmempoolentry", json!([txid.to_string()]))
+                .unwrap()
+        };
+        let (parent, child) = (entry(&txid), entry(child));
+        assert_eq!(parent["fees"]["base"].as_f64(), Some(0.0));
+        let vsize = parent["vsize"].as_u64().unwrap() + child["vsize"].as_u64().unwrap();
+        child["fees"]["base"].as_f64().unwrap() * 100_000_000.0 / vsize as f64
+    };
+    assert!((2.0..2.2).contains(&fee_rate_of(&child)));
+
+    // the last is above our limit of 20 sat/vB: it pays the limit, and there are no new quotes
+    for (market, paid) in [(10, 10.0), (100, 20.0)] {
+        w.sponsor.set_fee_rate(market);
+        assert!(w.sponsor.tick().unwrap().is_empty());
+        let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+        assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
+        assert!((paid..paid * 1.1).contains(&fee_rate_of(&raised)));
+        child = raised;
+    }
+    assert!(matches!(
+        w.sponsor.quote(&w.asset_id, 300),
+        Err(Error::FeeRateTooHigh { .. })
+    ));
+
+    // it isn't lowered again, nor submitted at each pass
+    w.sponsor.set_fee_rate(2);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), child);
+
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert_eq!(
+        state,
+        TransferState::Settled {
+            parent_txid: txid,
+            child_txid: Some(child)
+        }
+    );
+}
+
+#[test]
+fn lost_raise_reply_is_recovered() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // the reply to the second submission is lost
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let count = submissions.clone();
+    let mut w = world_on(node_behind(move |request, reply| {
+        let lose = request.contains("submitpackage") && count.fetch_add(1, Ordering::SeqCst) == 1;
+        (!lose).then_some(reply)
+    }));
+    let (quote, _) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    let first = child_of(&state);
+
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().contains_key(&quote.quote_id));
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert_ne!(raised, first);
+    assert!(in_mempool(&raised));
+    assert_eq!(submissions.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn parent_paid_by_somebody_else_settles() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1053,7 +1139,9 @@ fn parent_paid_by_somebody_else_settles() {
         parent.is_some()
     });
     let parent = parent.unwrap();
-    let coin = stranger.take(&node(), Amount::ONE_SAT).unwrap();
+    let coin = stranger
+        .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
+        .unwrap();
     let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
     node().submit_package(&parent, &child).unwrap();
 
@@ -1099,7 +1187,9 @@ fn parent_confirmed_before_its_release_to_us_settles() {
         parent.is_some()
     });
     let parent = deserialize_hex(&parent.unwrap()).unwrap();
-    let coin = stranger.take(&node(), Amount::ONE_SAT).unwrap();
+    let coin = stranger
+        .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
+        .unwrap();
     let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
     node().submit_package(&parent, &child).unwrap();
     mine(1);
@@ -1116,6 +1206,49 @@ fn parent_confirmed_before_its_release_to_us_settles() {
             child_txid: None
         }
     );
+}
+
+#[test]
+fn fee_is_raised_as_far_as_the_coin_goes() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    send_btc(&w.sponsor.pool().address().to_string(), 0.00005);
+    mine(1);
+    let (quote, _) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+
+    // 20 sat/vB would cost more than the 5,000 sats of the coin
+    w.sponsor.set_fee_rate(20);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert_ne!(raised, child_of(&state));
+    let entry = node()
+        .call("getmempoolentry", json!([raised.to_string()]))
+        .unwrap();
+    assert!(entry["fees"]["base"].as_f64().unwrap() > 0.00003);
+    // and it stays there
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), raised);
+}
+
+#[test]
+fn coin_leaves_room_to_raise_the_fee() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    // both can pay now, but only one at our limit of 20 sat/vB
+    for btc in [0.00005, 0.0002] {
+        send_btc(&w.sponsor.pool().address().to_string(), btc);
+    }
+    mine(1);
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    w.sponsor.set_fee_rate(20);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    let entry = node()
+        .call("getmempoolentry", json!([raised.to_string()]))
+        .unwrap();
+    assert!(entry["fees"]["base"].as_f64().unwrap() > 0.00005);
 }
 
 #[test]

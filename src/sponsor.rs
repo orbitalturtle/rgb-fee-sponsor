@@ -16,7 +16,7 @@ use crate::{
     child::build_child,
     fee_wallet::{self, FeeWallet},
     pool::{Coin, Pool},
-    pricing::Pricing,
+    pricing::{CHILD_VSIZE, Pricing, package_sats},
     rpc::BitcoindRpc,
     validator::{Reject, check_parent},
 };
@@ -25,6 +25,9 @@ use crate::{
 /// payment if the sender's proxy keeps the signed parent for at least 24 hours, so the broadcast
 /// deadline is always later than that. The hour less leaves time to confirm.
 pub const SUBMIT_WINDOW_SECS: u64 = 23 * 3600;
+
+/// What a child leaves of its coin, above the dust limit.
+const MIN_CHANGE_SATS: u64 = 1_000;
 
 /// The Fee Sponsor's answer to a quote request: everything the wallet needs to add it as a
 /// recipient.
@@ -56,10 +59,8 @@ pub enum TransferState {
     Expired,
     /// the released parent failed a check: not paid for
     Unpaid(String),
-    Submitted {
-        parent_txid: Txid,
-        child_txid: Txid,
-    },
+    /// `child_txid` changes whenever the fee is raised
+    Submitted { parent_txid: Txid, child_txid: Txid },
     /// `child_txid` is `None` if somebody else's child paid for the parent
     Confirmed {
         parent_txid: Txid,
@@ -76,16 +77,31 @@ struct Entry {
     /// UNIX timestamp in seconds. Never submit later
     submit_by: u64,
     state: TransferState,
-    /// the package last sent to the node, until we know whether the node has it
-    pending: Option<Pending>,
+    /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
+    /// lost
+    package: Option<Package>,
 }
 
-/// A package the node may or may not have accepted, e.g. if its reply was lost.
-struct Pending {
-    parent_txid: Txid,
-    child_txid: Txid,
+struct Package {
+    parent: Transaction,
     /// stays reserved, so that no other child spends it meanwhile
     coin: Coin,
+    /// each pays a higher fee than the one before and replaces it
+    children: Vec<Child>,
+}
+
+impl Package {
+    /// The highest fee rate the coin can pay, in sat/vB.
+    fn max_fee_rate(&self) -> u64 {
+        let sats = self.coin.value.to_sat().saturating_sub(MIN_CHANGE_SATS);
+        sats / (self.parent.vsize() as u64 + CHILD_VSIZE)
+    }
+}
+
+struct Child {
+    tx: Transaction,
+    /// sat/vB it pays for the package
+    fee_rate: u64,
 }
 
 pub struct Sponsor {
@@ -134,10 +150,17 @@ impl Sponsor {
         &mut self.pool
     }
 
+    /// Set the market's fee rate, in sat/vB: for new quotes, and to raise the fee of packages that
+    /// wait for a block.
+    pub fn set_fee_rate(&mut self, fee_rate: u64) {
+        self.pricing.fee_rate = fee_rate;
+    }
+
     /// Split a large coin of the pool if it runs out of coins, to be called now and then: it reads
     /// the node's whole UTXO set.
     pub fn refill_pool(&mut self) -> Result<Option<Txid>, Error> {
-        self.pool.refill(&self.bitcoind_rpc, self.pricing.fee_rate)
+        self.pool
+            .refill(&self.bitcoind_rpc, self.pricing.paid_fee_rate())
     }
 
     /// Quote the fee for a parent of `parent_vsize`. The sender's wallet gets the size by building
@@ -146,6 +169,7 @@ impl Sponsor {
     /// Fails if the pool has no coin free that could pay for it now. The coin isn't reserved, or
     /// quotes that nobody pays would use up the pool.
     pub fn quote(&mut self, asset_id: &str, parent_vsize: u64) -> Result<Quote, Error> {
+        self.pricing.check_fee_rate()?;
         self.pricing.check_parent_vsize(parent_vsize)?;
         let coin_value = self.coin_value(parent_vsize);
         if !self.pool.has_coin(&self.bitcoind_rpc, coin_value)? {
@@ -169,7 +193,7 @@ impl Sponsor {
                 quote: quote.clone(),
                 submit_by: quoted_at + self.submit_window_secs,
                 state: TransferState::Quoted,
-                pending: None,
+                package: None,
             },
         );
         Ok(quote)
@@ -206,7 +230,7 @@ impl Sponsor {
         let quote = entry.quote.clone();
         match entry.state.clone() {
             TransferState::Quoted => {
-                if let Some(submitted) = self.resolve_pending(id)? {
+                if let Some(submitted) = self.resolve_package(id)? {
                     return Ok(Some(submitted));
                 }
                 let Some(transfer) = self.wallet.transfer(&quote.asset_id, id)? else {
@@ -272,19 +296,7 @@ impl Sponsor {
                 }
                 self.fund_and_submit(id, &parent).map(Some)
             }
-            TransferState::Submitted {
-                parent_txid,
-                child_txid,
-            } => match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
-                Some(c) if c > 0 => {
-                    let ours = self.bitcoind_rpc.tx_confirmations(&child_txid)?;
-                    Ok(Some(TransferState::Confirmed {
-                        parent_txid,
-                        child_txid: ours.map(|_| child_txid),
-                    }))
-                }
-                _ => Ok(None),
-            },
+            TransferState::Submitted { parent_txid, .. } => self.follow(id, parent_txid),
             TransferState::Confirmed {
                 parent_txid,
                 child_txid,
@@ -307,62 +319,132 @@ impl Sponsor {
 
     /// Find out what became of a package whose submission failed: submitted if the node has its
     /// child, otherwise its coin is free again.
-    fn resolve_pending(&mut self, id: &str) -> Result<Option<TransferState>, Error> {
-        let entry = self.quotes.get_mut(id).expect("listed");
-        let Some(pending) = &entry.pending else {
+    fn resolve_package(&mut self, id: &str) -> Result<Option<TransferState>, Error> {
+        let Some(package) = &self.quotes[id].package else {
             return Ok(None);
         };
-        let known = self.bitcoind_rpc.tx_confirmations(&pending.child_txid)?;
-        let submitted = known.map(|_| TransferState::Submitted {
-            parent_txid: pending.parent_txid,
-            child_txid: pending.child_txid,
-        });
-        if submitted.is_none() {
-            self.pool.release(&pending.coin);
+        if let Some((child_txid, _)) = self.live_child(package)? {
+            return Ok(Some(TransferState::Submitted {
+                parent_txid: package.parent.compute_txid(),
+                child_txid,
+            }));
         }
-        entry.pending = None;
-        Ok(submitted)
+        let coin = package.coin;
+        self.pool.release(&coin);
+        self.quotes.get_mut(id).expect("listed").package = None;
+        Ok(None)
+    }
+
+    /// The child the node has, with its confirmations. At most one, since they replace each other.
+    fn live_child(&self, package: &Package) -> Result<Option<(Txid, u64)>, Error> {
+        for child in package.children.iter().rev() {
+            let txid = child.tx.compute_txid();
+            if let Some(confirmations) = self.bitcoind_rpc.tx_confirmations(&txid)? {
+                return Ok(Some((txid, confirmations)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Follow a submitted package until it confirms: raise its fee if the market's went up.
+    fn follow(&mut self, id: &str, parent_txid: Txid) -> Result<Option<TransferState>, Error> {
+        let entry = &self.quotes[id];
+        let package = entry.package.as_ref().expect("submitted");
+        let last = package.children.last().expect("submitted");
+        // the parent first: once it has confirmed, so has the child that paid for it
+        let parent = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
+        let live = self.live_child(package)?;
+        if parent.is_some_and(|c| c > 0) {
+            let child_txid = live.map(|(txid, _)| txid);
+            let coin = package.coin;
+            if child_txid.is_none() {
+                // somebody else's child paid, so ours can't confirm any more
+                self.pool.release(&coin);
+            }
+            self.quotes.get_mut(id).expect("listed").package = None;
+            return Ok(Some(TransferState::Confirmed {
+                parent_txid,
+                child_txid,
+            }));
+        }
+        // the node dropped the package
+        if parent.is_none() {
+            return Ok(None);
+        }
+        let submitted = |child_txid| {
+            Some(TransferState::Submitted {
+                parent_txid,
+                child_txid,
+            })
+        };
+        let fee_rate = self.pricing.paid_fee_rate().min(package.max_fee_rate());
+        // once our wallet has given up on the transfer, we would pay more for nothing
+        if fee_rate > last.fee_rate && !self.has_failed(id)? {
+            return self.submit_child(id, fee_rate).map(submitted);
+        }
+        // the last raise may not have reached the node
+        Ok(live.and_then(|(txid, _)| submitted(txid)))
+    }
+
+    /// Whether our wallet has failed the transfer.
+    fn has_failed(&self, id: &str) -> Result<bool, Error> {
+        let transfer = self.wallet.transfer(&self.quotes[id].quote.asset_id, id)?;
+        Ok(transfer.is_some_and(|t| fee_wallet::is_failed(&t)))
     }
 
     /// What a coin must be worth to pay for a parent of `parent_vsize` and leave some change.
     fn coin_value(&self, parent_vsize: u64) -> Amount {
-        Amount::from_sat(
-            self.pricing
-                .package_sats(parent_vsize)
-                .saturating_add(1_000),
-        )
+        coin_value(self.pricing.paid_fee_rate(), parent_vsize)
     }
 
     fn fund_and_submit(&mut self, id: &str, parent: &Transaction) -> Result<TransferState, Error> {
-        let fee = Amount::from_sat(self.pricing.package_sats(parent.vsize() as u64));
-        let coin_value = self.coin_value(parent.vsize() as u64);
-        let coin = self.pool.take(&self.bitcoind_rpc, coin_value)?;
-        let child = match build_child(parent, &coin, &self.pool, fee) {
-            Ok(child) => child,
-            Err(e) => {
-                self.pool.release(&coin);
-                return Err(e);
-            }
-        };
-        let (parent_txid, child_txid) = (parent.compute_txid(), child.compute_txid());
-        let entry = self.quotes.get_mut(id).expect("listed");
-        entry.pending = Some(Pending {
-            parent_txid,
-            child_txid,
+        let vsize = parent.vsize() as u64;
+        // with room to raise the fee, if possible
+        let wanted = coin_value(self.pricing.max_fee_rate, vsize);
+        let coin = self
+            .pool
+            .take(&self.bitcoind_rpc, self.coin_value(vsize), wanted)?;
+        self.quotes.get_mut(id).expect("listed").package = Some(Package {
+            parent: parent.clone(),
             coin,
+            children: vec![],
         });
         // on an error, the next pass finds out whether the node took the package
-        self.bitcoind_rpc.submit_package(parent, &child)?;
-        entry.pending = None;
+        let child_txid = self.submit_child(id, self.pricing.paid_fee_rate())?;
         Ok(TransferState::Submitted {
-            parent_txid,
+            parent_txid: parent.compute_txid(),
             child_txid,
         })
+    }
+
+    /// Submit the package of `id` with a new child paying `fee_rate`, which replaces the last one.
+    fn submit_child(&mut self, id: &str, fee_rate: u64) -> Result<Txid, Error> {
+        let entry = self.quotes.get_mut(id).expect("listed");
+        let package = entry.package.as_mut().expect("funded");
+        let fee = package_sats(fee_rate, package.parent.vsize() as u64);
+        let tx = build_child(
+            &package.parent,
+            &package.coin,
+            &self.pool,
+            Amount::from_sat(fee),
+        )?;
+        let txid = tx.compute_txid();
+        // remembered before submitting, in case the reply is lost
+        package.children.push(Child {
+            tx: tx.clone(),
+            fee_rate,
+        });
+        self.bitcoind_rpc.submit_package(&package.parent, &tx)?;
+        Ok(txid)
     }
 }
 
 fn double_spent(input: usize) -> TransferState {
     TransferState::Unpaid(Reject::InputMissing(input).to_string())
+}
+
+fn coin_value(fee_rate: u64, parent_vsize: u64) -> Amount {
+    Amount::from_sat(package_sats(fee_rate, parent_vsize).saturating_add(MIN_CHANGE_SATS))
 }
 
 fn now() -> u64 {

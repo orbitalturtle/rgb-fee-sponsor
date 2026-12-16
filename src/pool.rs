@@ -117,13 +117,19 @@ impl Pool {
 
     /// Whether a free confirmed UTXO of at least `min` is there for one child.
     pub fn has_coin(&mut self, bitcoind_rpc: &BitcoindRpc, min: Amount) -> Result<bool, Error> {
-        Ok(self.find(bitcoind_rpc, min)?.is_some())
+        Ok(self.find(bitcoind_rpc, min, min)?.is_some())
     }
 
-    /// Reserve a confirmed UTXO of at least `min` that no other child uses.
-    pub fn take(&mut self, bitcoind_rpc: &BitcoindRpc, min: Amount) -> Result<Coin, Error> {
+    /// Reserve a confirmed UTXO of at least `min`, and of `wanted` if possible, that no other child
+    /// uses.
+    pub fn take(
+        &mut self,
+        bitcoind_rpc: &BitcoindRpc,
+        min: Amount,
+        wanted: Amount,
+    ) -> Result<Coin, Error> {
         let coin = self
-            .find(bitcoind_rpc, min)?
+            .find(bitcoind_rpc, min, wanted)?
             .ok_or(Error::NoFunds(min.to_sat()))?;
         self.reserved.insert(coin.outpoint);
         Ok(coin)
@@ -134,10 +140,15 @@ impl Pool {
         self.reserved.remove(&coin.outpoint);
     }
 
-    /// The smallest free coin of at least `min`. Looks among the known coins first, since listing
-    /// them reads the node's whole UTXO set.
-    fn find(&mut self, bitcoind_rpc: &BitcoindRpc, min: Amount) -> Result<Option<Coin>, Error> {
-        while let Some(coin) = self.find_known(min) {
+    /// See `find_known`. Looks among the known coins first, since listing them reads the node's
+    /// whole UTXO set.
+    fn find(
+        &mut self,
+        bitcoind_rpc: &BitcoindRpc,
+        min: Amount,
+        wanted: Amount,
+    ) -> Result<Option<Coin>, Error> {
+        while let Some(coin) = self.find_known(min, wanted) {
             let info = bitcoind_rpc.get_tx_out(&coin.outpoint)?;
             if info.is_some_and(|i| i.confirmations > 0) {
                 return Ok(Some(coin));
@@ -149,13 +160,24 @@ impl Pool {
             return Ok(None);
         }
         self.list(bitcoind_rpc)?;
-        Ok(self.find_known(min))
+        Ok(self.find_known(min, wanted))
     }
 
-    fn find_known(&self, min: Amount) -> Option<Coin> {
-        self.free()
-            .filter(|c| c.value >= min)
+    /// The smallest free coin of at least `wanted`, or else the largest of at least `min`. A much
+    /// larger one only if there is no other: it is the reserve to split, and would be locked up
+    /// until the child confirms.
+    fn find_known(&self, min: Amount, wanted: Amount) -> Option<Coin> {
+        let reserve = wanted
+            .max(self.target.coin_value)
+            .to_sat()
+            .saturating_mul(2);
+        let usable = || self.free().filter(|c| c.value >= min);
+        let ordinary = || usable().filter(|c| c.value.to_sat() <= reserve);
+        ordinary()
+            .filter(|c| c.value >= wanted)
             .min_by_key(|c| c.value)
+            .or_else(|| ordinary().max_by_key(|c| c.value))
+            .or_else(|| usable().min_by_key(|c| c.value))
     }
 
     fn free(&self) -> impl Iterator<Item = Coin> {
@@ -384,5 +406,34 @@ mod tests {
         assert!(split(&[15_000]).is_none());
         assert!(split(&[5_000]).is_none());
         assert!(split(&[]).is_none());
+    }
+
+    #[test]
+    fn a_child_takes_a_coin_with_room_but_not_the_reserve() {
+        let found = |values: &[u64], min, wanted| {
+            let mut pool = Pool::from_seed(b"pool", Network::Regtest, TARGET);
+            let coins = values.iter().enumerate();
+            pool.known = coins
+                .map(|(i, v)| Coin {
+                    outpoint: OutPoint::new(Hash::all_zeros(), i as u32),
+                    value: Amount::from_sat(*v),
+                })
+                .collect();
+            let coin = pool.find_known(Amount::from_sat(min), Amount::from_sat(wanted));
+            coin.map(|c| c.value.to_sat())
+        };
+        // the smallest with room to raise the fee
+        assert_eq!(found(&[3_000, 12_000, 9_000], 2_000, 9_000), Some(9_000));
+        // not the reserve, even if the others have less room
+        assert_eq!(
+            found(&[900_000, 9_000, 10_000], 2_000, 10_200),
+            Some(10_000)
+        );
+        // unless nothing else can pay
+        assert_eq!(
+            found(&[900_000, 800_000, 1_000], 2_000, 10_200),
+            Some(800_000)
+        );
+        assert_eq!(found(&[1_000], 2_000, 10_200), None);
     }
 }

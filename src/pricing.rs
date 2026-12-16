@@ -13,8 +13,11 @@ pub const TRUC_MAX_VSIZE: u64 = 10_000;
 /// from its node and the price from a feed.
 #[derive(Debug, Clone, Copy)]
 pub struct Pricing {
-    /// sat/vB the package pays
+    /// the market's fee rate in sat/vB
     pub fee_rate: u64,
+    /// the most we pay in sat/vB, for a package quoted when the market was lower. Limits what a fee
+    /// spike can cost us. No new quotes above it
+    pub max_fee_rate: u64,
     /// asset units per sat, as a fraction
     pub units_per_sat: (u64, u64),
     /// largest parent to quote for, in vbytes; `TRUC_MAX_VSIZE` applies if this is higher
@@ -31,19 +34,35 @@ impl Pricing {
         Ok(())
     }
 
-    /// Sats the child pays for a parent of `parent_vsize`, since the parent pays none.
-    pub fn package_sats(&self, parent_vsize: u64) -> u64 {
-        self.fee_rate * (parent_vsize + CHILD_VSIZE)
+    /// Refuse to quote while the market is above our limit: the package would not confirm in time.
+    pub fn check_fee_rate(&self) -> Result<(), Error> {
+        if self.fee_rate > self.max_fee_rate {
+            return Err(Error::FeeRateTooHigh {
+                fee_rate: self.fee_rate,
+                max: self.max_fee_rate,
+            });
+        }
+        Ok(())
+    }
+
+    /// The fee rate a package pays now, in sat/vB.
+    pub fn paid_fee_rate(&self) -> u64 {
+        self.fee_rate.min(self.max_fee_rate)
     }
 
     /// The fee in the asset for a parent of `parent_vsize`, rounded up. Capped at `u64::MAX`, more
     /// than anybody can pay, rather than wrapping around to a small fee.
     pub fn asset_fee(&self, parent_vsize: u64) -> u64 {
         let (num, den) = self.units_per_sat;
-        let fee = (u128::from(self.package_sats(parent_vsize)) * u128::from(num))
+        let fee = (u128::from(package_sats(self.fee_rate, parent_vsize)) * u128::from(num))
             .div_ceil(u128::from(den));
         u64::try_from(fee).unwrap_or(u64::MAX)
     }
+}
+
+/// Sats the child pays for a parent of `parent_vsize`, since the parent pays none.
+pub fn package_sats(fee_rate: u64, parent_vsize: u64) -> u64 {
+    fee_rate.saturating_mul(parent_vsize.saturating_add(CHILD_VSIZE))
 }
 
 #[cfg(test)]
@@ -54,10 +73,11 @@ mod tests {
     fn prices_the_package_and_rounds_up() {
         let p = Pricing {
             fee_rate: 2,
+            max_fee_rate: 50,
             units_per_sat: (1, 3),
             max_parent_vsize: 1_000,
         };
-        assert_eq!(p.package_sats(200), 720);
+        assert_eq!(package_sats(p.fee_rate, 200), 720);
         assert_eq!(p.asset_fee(200), 240);
         assert_eq!(p.asset_fee(201), 241);
 
@@ -73,6 +93,7 @@ mod tests {
     fn limits_the_parent_size() {
         let mut p = Pricing {
             fee_rate: 2,
+            max_fee_rate: 50,
             units_per_sat: (1, 1),
             max_parent_vsize: 1_000,
         };
@@ -88,5 +109,22 @@ mod tests {
         p.max_parent_vsize = u64::MAX;
         assert!(p.check_parent_vsize(TRUC_MAX_VSIZE).is_ok());
         assert!(p.check_parent_vsize(TRUC_MAX_VSIZE + 1).is_err());
+    }
+
+    #[test]
+    fn limits_the_fee_rate() {
+        let mut p = Pricing {
+            fee_rate: 50,
+            max_fee_rate: 50,
+            units_per_sat: (1, 1),
+            max_parent_vsize: 1_000,
+        };
+        assert!(p.check_fee_rate().is_ok());
+        p.fee_rate = 51;
+        assert!(matches!(
+            p.check_fee_rate(),
+            Err(Error::FeeRateTooHigh { .. })
+        ));
+        assert_eq!(p.paid_fee_rate(), 50);
     }
 }
