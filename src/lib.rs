@@ -17,4 +17,4 @@ pub mod sponsor;
 pub mod validator;
 
 pub use error::Error;
-pub use sponsor::{Quote, Sponsor, TransferState};
+pub use sponsor::{Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState};

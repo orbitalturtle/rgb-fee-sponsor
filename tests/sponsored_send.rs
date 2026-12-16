@@ -15,7 +15,7 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, Sponsor, TransferState,
+    Error, Quote, SUBMIT_WINDOW_SECS, Sponsor, TransferState,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::Pool,
@@ -253,10 +253,14 @@ fn world_on(sponsor_node: BitcoindRpc) -> World {
 }
 
 fn world_with_empty_pool(sponsor_node: BitcoindRpc) -> World {
-    world_with_ttl(sponsor_node, 7_200)
+    world_with_times(sponsor_node, 7_200, SUBMIT_WINDOW_SECS)
 }
 
-fn world_with_ttl(sponsor_node: BitcoindRpc, quote_ttl_secs: u64) -> World {
+fn world_with_times(
+    sponsor_node: BitcoindRpc,
+    quote_ttl_secs: u64,
+    submit_window_secs: u64,
+) -> World {
     let sender = Party::funded();
     let asset_id = sender
         .wallet
@@ -293,6 +297,7 @@ fn world_with_ttl(sponsor_node: BitcoindRpc, quote_ttl_secs: u64) -> World {
     let mut sponsor = Sponsor::new(
         PRICING,
         quote_ttl_secs,
+        submit_window_secs,
         FeeWallet::new(wallet, online, vec![PROXY.to_string()]),
         pool,
         sponsor_node,
@@ -732,7 +737,7 @@ fn refresh_failure_is_reported() {
 #[ignore = "takes over 5 minutes"]
 fn unpaid_quotes_expire_and_free_their_slots() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut w = world_with_ttl(node(), 60);
+    let mut w = world_with_times(node(), 60, SUBMIT_WINDOW_SECS);
     // ask for quotes until the wallet has no room for another invoice
     let mut quotes = vec![];
     let full = loop {
@@ -768,4 +773,35 @@ fn unpaid_quotes_expire_and_free_their_slots() {
             .all(|q| state(&w, q) == TransferState::Expired)
     );
     w.sponsor.quote(&w.asset_id, 300).unwrap();
+}
+
+#[test]
+fn package_is_not_submitted_too_late() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_times(node(), 7_200, 60);
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let quoted_at = now();
+    let txid = w.sender.send(
+        &w.asset_id,
+        vec![to_bob, sponsor_recipient(&quote).unwrap()],
+    );
+    // paid and released, but the pool is empty until it's too late
+    wait_for("out of funds", || {
+        w.bob.refresh();
+        let errors = w.sponsor.tick().unwrap();
+        matches!(errors.get(&quote.quote_id), Some(Error::NoFunds(_)))
+    });
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Expired
+    );
+    assert!(!in_mempool(&txid));
 }

@@ -21,6 +21,11 @@ use crate::{
     validator::check_parent,
 };
 
+/// How long after a quote the Fee Sponsor may still submit its package. rgb-lib only accepts a
+/// payment if the sender's proxy keeps the signed parent for at least 24 hours, so the broadcast
+/// deadline is always later than that. The hour less leaves time to confirm.
+pub const SUBMIT_WINDOW_SECS: u64 = 23 * 3600;
+
 /// The Fee Sponsor's answer to a quote request: everything the wallet needs to add it as a
 /// recipient.
 #[derive(Debug, Clone)]
@@ -47,7 +52,7 @@ pub enum TransferState {
     /// rgb-lib failed the transfer: we refused the payment (e.g. underpaid, wrong asset, invalid
     /// consignment), or another recipient didn't accept theirs in time
     Failed,
-    /// nobody paid before the quote expired
+    /// nobody paid before the quote expired, or we couldn't submit the parent in time
     Expired,
     /// the released parent failed a check: not paid for
     Unpaid(String),
@@ -67,6 +72,8 @@ pub enum TransferState {
 
 struct Entry {
     quote: Quote,
+    /// UNIX timestamp in seconds. Never submit later
+    submit_by: u64,
     state: TransferState,
     /// the package last sent to the node, until we know whether the node has it
     pending: Option<Pending>,
@@ -85,6 +92,8 @@ pub struct Sponsor {
     pricing: Pricing,
     /// how long a quote and its invoice are valid
     quote_ttl_secs: u64,
+    /// how long after a quote its package may be submitted, see [`SUBMIT_WINDOW_SECS`]
+    submit_window_secs: u64,
     /// the Fee Sponsor's RGB wallet: issues the invoices and receives the fees in the asset
     wallet: FeeWallet,
     /// the Fee Sponsor's BTC wallet: the coins that pay for the children
@@ -100,6 +109,7 @@ impl Sponsor {
     pub fn new(
         pricing: Pricing,
         quote_ttl_secs: u64,
+        submit_window_secs: u64,
         wallet: FeeWallet,
         pool: Pool,
         bitcoind_rpc: BitcoindRpc,
@@ -107,6 +117,7 @@ impl Sponsor {
         Self {
             pricing,
             quote_ttl_secs,
+            submit_window_secs,
             wallet,
             pool,
             bitcoind_rpc,
@@ -127,7 +138,8 @@ impl Sponsor {
     pub fn quote(&mut self, asset_id: &str, parent_vsize: u64) -> Result<Quote, Error> {
         self.pricing.check_parent_vsize(parent_vsize)?;
         let fee_amount = self.pricing.asset_fee(parent_vsize);
-        let expires_at = now() + self.quote_ttl_secs;
+        let quoted_at = now();
+        let expires_at = quoted_at + self.quote_ttl_secs;
         let data = self.wallet.invoice(asset_id, fee_amount, expires_at)?;
         let quote = Quote {
             quote_id: data.recipient_id.clone(),
@@ -141,6 +153,7 @@ impl Sponsor {
             quote.quote_id.clone(),
             Entry {
                 quote: quote.clone(),
+                submit_by: quoted_at + self.submit_window_secs,
                 state: TransferState::Quoted,
                 pending: None,
             },
@@ -192,6 +205,10 @@ impl Sponsor {
                     let expired = self.wallet.expire(&transfer, now())?;
                     return Ok(expired.then_some(TransferState::Expired));
                 };
+                // past the broadcast deadline the others may have failed the transfer
+                if now() > self.quotes[id].submit_by {
+                    return Ok(Some(TransferState::Expired));
+                }
                 let inputs = parent
                     .input
                     .iter()

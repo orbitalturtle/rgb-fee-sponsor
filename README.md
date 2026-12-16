@@ -20,14 +20,14 @@ output and a pool UTXO and pays for both.
 | `sponsor` | The loop: quote → check → fund and submit → confirmed → settled |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
 
-Not yet (later build-plan steps): fee bumping, the broadcast deadline, eviction resubmit, pool
+Not yet (later build-plan steps): fee bumping, eviction resubmit, pool
 fan-out, HTTP API, persistence, market fee rate and asset price.
 
 Still to do after submitting:
 
-- Step 2, broadcast deadline: if the package confirms only after rgb-lib's deadline, the RGB wallet
-  has already failed the transfer. The Fee Sponsor then paid the Bitcoin fee but its wallet doesn't
-  show the asset, and the quote stays `Confirmed`.
+- If the package is submitted in time but confirms only after rgb-lib's deadline (at least 48 hours
+  after the quote), the RGB wallet has already failed the transfer. The Fee Sponsor then paid the
+  Bitcoin fee but its wallet doesn't show the asset, and the quote stays `Confirmed`.
 
 Still to do for the checks on the parent:
 
