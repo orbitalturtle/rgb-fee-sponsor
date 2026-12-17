@@ -1,0 +1,32 @@
+# Settings for the regtest stack of `./regtest.sh start`.
+
+# The keys and the RGB wallet. Back it up as a whole.
+data_dir = "data"
+# Keep it local: the API has no authentication yet.
+listen = "127.0.0.1:3200"
+indexer = "tcp://127.0.0.1:60001"
+proxy = "rpc://127.0.0.1:3100/json-rpc"
+
+[bitcoind]
+url = "http://127.0.0.1:28443"
+user = "user"
+password = "default_password"
+
+[pricing]
+# sat/vB: what quotes are priced at, and the most a package may pay
+fee_rate = 2
+max_fee_rate = 20
+# asset units per sat, as a fraction
+units_per_sat = [1, 1]
+# vB, the largest transaction to sponsor
+max_parent_vsize = 1000
+
+# The BTC coins that pay the fees: how many to keep ready, and their size
+[pool]
+coins = 4
+coin_sats = 25000
+
+# The assets accepted as payment, each with a file holding its contract
+# [[assets]]
+# asset_id = "rgb:..."
+# contract = "contract.rgb"

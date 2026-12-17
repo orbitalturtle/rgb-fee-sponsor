@@ -37,7 +37,23 @@ prints each state of the transfer, up to `settled`. It keeps serving until Ctrl-
 ready-made `curl` command for each request below. Nothing is kept between runs. Afterwards, stop the
 stack with `./regtest.sh stop`.
 
-This only runs on regtest for now. A program for testnet and mainnet will come later.
+### Running the program
+
+The example starts from scratch each time. The program keeps its wallets and open transfers, so it can
+be stopped and started again at any time. It also only runs on regtest for now:
+
+```sh
+cp settings.example.toml settings.toml
+cargo run -- settings.toml
+```
+
+The first start makes new keys, in a file called `mnemonic` in the data directory, and prints two
+addresses. Send BTC to both and add the assets to accept to `settings.toml`, then start it again: it
+makes the RGB wallet's UTXOs at each start, if some are missing. The other settings are explained in
+the file.
+
+The data directory holds the keys and the RGB wallet. They belong together: back up all of it, and
+never start from an old copy. Open transfers aren't kept over a restart yet.
 
 ### Using the API
 
@@ -73,7 +89,7 @@ after an invoice expires before it lets go of it.
 
 ## Next steps
 
-Not yet: persistence, a binary to run, market fee rate and asset price.
+Not yet: persistence, market fee rate and asset price.
 
 Before the API can face the internet:
 
@@ -82,7 +98,7 @@ Before the API can face the internet:
 - A sender's proxy that accepts connections but never answers holds up each pass for up to 2 minutes,
   and all quotes with it: rgb-lib refreshes one transfer after another.
 - The fees received stay on the RGB wallet's UTXOs and fill them up. Once no slot is left, quotes
-  fail until the operator creates more UTXOs. The service will have to do that itself.
+  fail until the next start, which creates more UTXOs. The service will have to do that itself.
 - It needs a reverse proxy for TLS, timeouts on slow connections and, for wallets in a browser, CORS
   headers.
 - Listing the pool's coins reads the node's whole UTXO set, every 10 minutes and sometimes when the
