@@ -200,10 +200,15 @@ impl Party {
     }
 
     fn send_begin(&mut self, asset_id: &str, recipients: Vec<Recipient>, dry_run: bool) -> String {
+        self.begin(HashMap::from([(asset_id.to_string(), recipients)]), dry_run)
+    }
+
+    /// Like `send_begin`, with recipients by asset.
+    fn begin(&mut self, recipients: HashMap<String, Vec<Recipient>>, dry_run: bool) -> String {
         self.wallet
             .send_begin(
                 self.online,
-                HashMap::from([(asset_id.to_string(), recipients)]),
+                recipients,
                 false,
                 0,
                 1,
@@ -218,6 +223,10 @@ impl Party {
     /// The zero-fee send: sign and post the consignment; nobody but the Fee Sponsor broadcasts.
     fn send(&mut self, asset_id: &str, recipients: Vec<Recipient>) -> Txid {
         let psbt = self.send_begin(asset_id, recipients, false);
+        self.sign_and_post(psbt)
+    }
+
+    fn sign_and_post(&mut self, psbt: String) -> Txid {
         let signed = self.wallet.sign_psbt(psbt, None).unwrap();
         self.wallet
             .send_end(self.online, signed)
@@ -520,6 +529,60 @@ fn sponsored_send_settles() {
         w.sender.balance(&w.asset_id),
         ISSUED - TO_BOB - quote.fee_amount
     );
+}
+
+#[test]
+fn fee_can_be_paid_in_another_asset() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    // the Fee Sponsor doesn't accept this one
+    let sent = w
+        .sender
+        .wallet
+        .issue_asset_nia("SENT".into(), "Sent".into(), 0, vec![ISSUED])
+        .unwrap()
+        .asset_id;
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let begin = |w: &mut World, fee: Recipient, dry_run| {
+        let recipients = HashMap::from([
+            (sent.clone(), vec![to_bob.clone()]),
+            (w.asset_id.clone(), vec![fee]),
+        ]);
+        w.sender.begin(recipients, dry_run)
+    };
+    // sized with a placeholder for the Fee Sponsor, since its asset may add an input
+    let unused = w.bob.wallet.blind_receive(
+        Some(w.bob.online),
+        None,
+        Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
+        now() + 86_400,
+        vec![PROXY.to_string()],
+        1,
+        None,
+        None,
+    );
+    let placeholder = blind_recipient(&unused.unwrap(), 1);
+    let sized = begin(&mut w, placeholder, true);
+    let vsize = estimate_parent_vsize(&Psbt::from_str(&sized).unwrap());
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let psbt = begin(&mut w, sponsor_recipient(&quote).unwrap(), false);
+    let txid = w.sender.sign_and_post(psbt);
+
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    mine(1);
+    wait_for("everybody settles", || {
+        w.sender.refresh();
+        w.bob.refresh();
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "settled"
+            && w.sender.sender_status(&txid) == TransferStatus::Settled
+            && w.bob.balance(&sent) == TO_BOB
+    });
+    assert_eq!(w.sender.balance(&sent), ISSUED - TO_BOB);
+    assert_eq!(w.sender.balance(&w.asset_id), ISSUED - quote.fee_amount);
 }
 
 #[test]
