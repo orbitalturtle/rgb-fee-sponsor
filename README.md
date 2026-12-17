@@ -10,6 +10,9 @@ rgb-lib NACKs an underpaying transfer before the ACK. Once every recipient ACKs,
 releases the parent; the Fee Sponsor checks it, then submits it with a child that spends the P2A
 output and a pool UTXO and pays for both.
 
+[SPEC.md](SPEC.md) is the draft protocol between the sender's wallet and the Fee Sponsor. `api`
+serves it over HTTP.
+
 | Module | Role |
 | --- | --- |
 | `pricing` | Package price: (parent + child vsize) × fee rate, in the asset |
