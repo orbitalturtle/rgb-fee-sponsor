@@ -1441,17 +1441,33 @@ fn parent_double_spent_before_submitting_is_not_paid() {
 }
 
 #[test]
-fn tx_is_not_unknown_while_the_node_indexes() {
+fn tx_is_not_unknown_while_the_node_indexes_or_starts() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let unknown = Txid::from_str(&"ab".repeat(32)).unwrap();
     assert_eq!(node().tx_confirmations(&unknown).unwrap(), None);
-    let indexing = node_behind(|_, reply| {
+    // the errors must be the node's, not those of a proxy that panicked
+    let busy = "Blockchain transactions are still in the process of being indexed.";
+    let indexing = node_behind(|request, reply| {
+        if !request.contains("getrawtransaction") {
+            return Some(reply);
+        }
         let done = "Use gettransaction for wallet transactions.";
         assert!(reply.contains(done), "{reply}");
-        let busy = "Blockchain transactions are still in the process of being indexed.";
         Some(reply.replace(done, busy))
     });
-    assert!(indexing.tx_confirmations(&unknown).is_err());
+    let error = indexing.tx_confirmations(&unknown).unwrap_err().to_string();
+    assert!(error.contains(busy), "{error}");
+
+    let starting = node_behind(|request, reply| {
+        if !request.contains("getmempoolinfo") {
+            return Some(reply);
+        }
+        let loaded = r#""loaded":true"#;
+        assert!(reply.contains(loaded), "{reply}");
+        Some(reply.replace(loaded, r#""loaded":false"#))
+    });
+    let error = starting.tx_confirmations(&unknown).unwrap_err().to_string();
+    assert!(error.contains("the mempool is still loading"), "{error}");
 }
 
 /// The API of a running Fee Sponsor.
