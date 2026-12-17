@@ -364,6 +364,7 @@ pub(crate) mod tests {
     fn report(state: &'static str) -> Report {
         Report {
             state,
+            released: false,
             txid: None,
             child_txid: None,
             fee_rate: None,

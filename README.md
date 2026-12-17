@@ -68,7 +68,7 @@ curl -s http://127.0.0.1:3200/json-rpc -H 'Content-Type: application/json' \
 | `server.info` | | Version, and whether new quotes are accepted |
 | `asset.list` | | Assets accepted as payment, with the lowest and highest fee |
 | `quote.create` | `asset_id`, `vsize` | The fee in the asset and the invoice to pay it to |
-| `transfer.status` | `quote_id` | State, TXIDs, fee rate and confirmations |
+| `transfer.status` | `quote_id` | State, whether the signed parent was released, TXIDs, fee rate and confirmations |
 | `transfer.notify` | `quote_id` | `true`. Makes the Fee Sponsor check for the payment at once |
 
 To pay for a quote, a wallet adds its invoice as one more recipient of the send and sends with fee
@@ -83,8 +83,8 @@ With the stack running:
 cargo test
 ```
 
-`cargo test -- --ignored` runs the expiry test, which takes over 5 minutes: rgb-lib waits that long
-after an invoice expires before it lets go of it.
+`cargo test -- --ignored` runs the two expiry tests, which take over 5 minutes each: rgb-lib waits
+that long before it lets go of an expired invoice, and allows no shorter expiry for a send.
 
 ## Next steps
 

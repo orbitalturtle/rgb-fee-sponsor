@@ -82,7 +82,7 @@ impl TransferState {
     }
 }
 
-/// How far a payment is while its transfer is `Quoted`.
+/// How far the payment got. Goes on from here once its transfer is no longer `Quoted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Progress {
     /// no payment yet
@@ -95,11 +95,34 @@ pub(crate) enum Progress {
     Released,
 }
 
+impl Progress {
+    /// As the API names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Quoted => "quoted",
+            Self::Received => "received",
+            Self::Acked => "acked",
+            Self::Released => "released",
+        }
+    }
+
+    /// Why a transfer that got this far expired.
+    fn expiry_reason(self) -> &'static str {
+        match self {
+            Self::Quoted | Self::Received => "not paid in time",
+            Self::Acked => "another recipient refused, or didn't accept in time",
+            Self::Released => "not broadcast in time",
+        }
+    }
+}
+
 /// Where a transfer is, as the API reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     /// a state of the protocol
     pub state: &'static str,
+    /// whether the signed parent was released: others may have it too, and it never expires
+    pub released: bool,
     /// the parent
     pub txid: Option<Txid>,
     /// our child, if it is the one that pays
@@ -108,7 +131,7 @@ pub struct Report {
     pub fee_rate: Option<u64>,
     /// confirmations of the parent, once submitted. No longer counted once settled
     pub confirmations: Option<u64>,
-    /// why the Fee Sponsor didn't pay
+    /// why the Fee Sponsor didn't pay, or the transfer expired
     pub reason: Option<String>,
 }
 
@@ -140,6 +163,8 @@ impl Entry {
         | TransferState::Settled { parent_txid, .. } = &state
         {
             self.txid = Some(*parent_txid);
+            // also if it confirmed before it was released to us
+            self.progress = Progress::Released;
         }
         self.state = state;
     }
@@ -147,6 +172,7 @@ impl Entry {
     pub fn report(&self) -> Report {
         let mut report = Report {
             state: "",
+            released: self.progress == Progress::Released,
             txid: self.txid,
             child_txid: None,
             fee_rate: None,
@@ -154,21 +180,22 @@ impl Entry {
             reason: None,
         };
         report.state = match &self.state {
-            TransferState::Quoted => match self.progress {
-                Progress::Quoted => "quoted",
-                Progress::Received => "received",
-                Progress::Acked => "acked",
-                Progress::Released => "released",
-            },
+            TransferState::Quoted => self.progress.name(),
             // once we have accepted the payment, only the others or the deadline can fail it
             TransferState::Failed => match self.progress {
                 Progress::Quoted | Progress::Received => {
                     report.reason = Some("too low, of another asset or invalid".to_string());
                     "nacked"
                 }
-                Progress::Acked | Progress::Released => "expired",
+                Progress::Acked | Progress::Released => {
+                    report.reason = Some(self.progress.expiry_reason().to_string());
+                    "expired"
+                }
             },
-            TransferState::Expired => "expired",
+            TransferState::Expired => {
+                report.reason = Some(self.progress.expiry_reason().to_string());
+                "expired"
+            }
             TransferState::Unpaid(reason) => {
                 report.reason = Some(reason.clone());
                 "unpaid"
