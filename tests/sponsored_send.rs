@@ -3,8 +3,12 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
     str::FromStr,
     sync::{
         Arc, Mutex,
@@ -1196,6 +1200,24 @@ fn lost_raise_reply_is_recovered() {
 }
 
 #[test]
+fn invoice_without_a_quote_is_withdrawn() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let quote = w.sponsor.quote(&w.asset_id, 300).unwrap();
+    // an invoice the sponsor has no quote for
+    let wallet = w.sponsor.wallet();
+    let unseen = wallet.invoice(&w.asset_id, 1, now() + 7_200).unwrap();
+
+    assert_eq!(w.sponsor.withdraw_unknown_invoices().unwrap(), 1);
+    let mut status = |id: &str| {
+        let transfer = w.sponsor.wallet().transfer(&w.asset_id, id);
+        transfer.unwrap().unwrap().status
+    };
+    assert_eq!(status(&unseen.recipient_id), TransferStatus::Failed);
+    assert_eq!(status(&quote.quote_id), TransferStatus::WaitingCounterparty);
+}
+
+#[test]
 fn dropped_package_is_submitted_again() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     // while the flag is set, the node doesn't know any TX, until the next submission
@@ -1674,4 +1696,132 @@ fn api_refuses_quotes_while_the_node_is_down() {
     assert_eq!(status(post().send_string("{}")), 415);
     let json = post().set("Content-Type", "application/json");
     assert_eq!(status(json.send_string(&" ".repeat(20_000))), 413);
+}
+
+/// The program, killed when dropped.
+struct Program(Child);
+
+impl Program {
+    /// Start it and return what it prints on stdout up to its addresses: the pool's and the RGB
+    /// wallet's. Its log goes to the file `log`.
+    fn start(settings: &Path, log: &Path) -> (Self, [String; 2]) {
+        let log = File::options().create(true).append(true).open(log).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
+            .arg(settings)
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let addresses = ["Pool address: ", "RGB wallet address: "].map(|name| {
+            let line = lines.next().expect("started").unwrap();
+            line.strip_prefix(name).unwrap().to_string()
+        });
+        (Self(child), addresses)
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn program_sponsors_a_transfer() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sender = Party::funded();
+    let asset = sender
+        .wallet
+        .issue_asset_nia("USDT".into(), "Tether".into(), 0, vec![ISSUED]);
+    let asset_id = asset.unwrap().asset_id;
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let contracts = dir.path().to_string_lossy().into_owned();
+    let contract = sender.wallet.export_contract(asset_id.clone(), contracts);
+
+    // the example settings, plus the asset
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap().to_string();
+    drop(free);
+    let data = at("data");
+    let settings = include_str!("../settings.example.toml")
+        .replace("\"data\"", &format!("{data:?}"))
+        .replace("127.0.0.1:3200", &address);
+    let asset = format!(
+        "[[assets]]\nasset_id = {asset_id:?}\ncontract = {:?}\n",
+        contract.unwrap()
+    );
+    let settings = format!("{settings}{asset}");
+    std::fs::write(at("settings.toml"), settings).unwrap();
+    let start = || Program::start(&at("settings.toml"), &at("log"));
+
+    // the first start makes the wallets, the second one the RGB wallet's UTXOs
+    let (program, addresses) = start();
+    let api = Api {
+        url: format!("http://{address}/json-rpc"),
+        _rt: tokio::runtime::Runtime::new().unwrap(),
+    };
+    let serving = || {
+        ureq::get(&api.url)
+            .call()
+            .is_err_and(|e| e.kind() == ureq::ErrorKind::HTTP)
+    };
+    wait_for("serving", serving);
+    drop(program);
+    for address in &addresses {
+        send_btc(address, 0.01);
+    }
+    mine(1);
+    let accepting =
+        || serving() && api.call("server.info", json!({}))["result"]["accepting_quotes"] == true;
+    // the indexer may need a moment to see the block
+    let mut program = None;
+    wait_for("UTXOs made", || {
+        drop(program.take());
+        let (started, again) = start();
+        assert_eq!(again[0], addresses[0]);
+        program = Some(started);
+        wait_for("serving", serving);
+        let log = std::fs::read_to_string(at("log")).unwrap();
+        log.contains("created 5 UTXOs")
+    });
+    // and the pool splits its coin
+    mine(1);
+    wait_for("accepting quotes", || {
+        mine(1);
+        sleep(Duration::from_secs(1));
+        accepting()
+    });
+
+    let mut program = program.unwrap();
+    let quote = api.quote(&asset_id, 300);
+    let to_sponsor = sponsor_recipient(&quote).unwrap();
+    let txid = sender.send(&asset_id, vec![to_sponsor]);
+    let notify = || drop(api.call("transfer.notify", json!({"quote_id": quote.quote_id})));
+    let submitted = api.wait_until(&quote, "submitted", notify);
+    assert_eq!(submitted["txid"], txid.to_string());
+    mine(1);
+    api.wait_until(&quote, "settled", || {});
+
+    // stopped in an orderly way
+    let pid = program.0.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    assert!(program.0.wait().unwrap().success());
+
+    let file = data.join("mnemonic");
+    let mode = file.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mnemonic = std::fs::read_to_string(&file).unwrap();
+    let log = std::fs::read_to_string(at("log")).unwrap();
+    assert!(!log.contains(mnemonic.trim()) && !log.contains("default_password"));
+
+    // lost keys aren't replaced by new ones
+    std::fs::remove_file(&file).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
+        .arg(at("settings.toml"))
+        .output();
+    assert!(!refused.unwrap().status.success());
+    assert!(!file.exists());
 }

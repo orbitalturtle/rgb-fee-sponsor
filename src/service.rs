@@ -77,6 +77,7 @@ enum Command {
         reply: oneshot::Sender<Result<Quote, Error>>,
     },
     Notify,
+    Stop,
 }
 
 /// What the sponsor last published.
@@ -93,6 +94,8 @@ struct Shared {
     published: RwLock<Published>,
     /// a notification is waiting: one is enough
     notified: AtomicBool,
+    /// see [`Service::stop`]
+    stopping: AtomicBool,
 }
 
 /// A handle to the running sponsor. It stops once every handle is dropped.
@@ -133,6 +136,17 @@ impl Service {
     pub fn report(&self, quote_id: &str) -> Option<Report> {
         let published = self.shared.published.read().expect("lock");
         published.reports.get(quote_id).cloned()
+    }
+
+    /// Stop the sponsor once its current pass is done, even while other handles are left, e.g. in
+    /// connections the API still keeps open.
+    pub fn stop(&self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        if let Ok(mut published) = self.shared.published.write() {
+            published.accepting_quotes = false;
+        }
+        // to wake it up, unless the queue is full, when it sees the flag after the next command
+        let _ = self.commands.try_send(Command::Stop);
     }
 
     /// Start the next pass early, since the payment for a quote has been posted. Returns whether we
@@ -194,6 +208,9 @@ fn run(
     // when we last couldn't quote, e.g. because the RGB wallet has no UTXO slot free
     let mut last_trouble: Option<Instant> = None;
     loop {
+        if shared.stopping.load(Ordering::SeqCst) {
+            return sponsor;
+        }
         if Instant::now() >= next_pass {
             // while a split waits for a block this is quick, and its coins are needed soon
             let splitting = sponsor.pool().is_splitting();
@@ -238,11 +255,18 @@ fn run(
                 vsize,
                 reply,
             }) => {
-                // the wallet may have given up meanwhile
-                if reply.is_closed() {
+                // the wallet may have given up meanwhile. Or we are stopping: dropping the reply
+                // tells the wallet we're unavailable, and gives it no invoice nobody will follow
+                if reply.is_closed() || shared.stopping.load(Ordering::SeqCst) {
                     continue;
                 }
                 match quote(&mut sponsor, &asset_id, vsize) {
+                    // we began stopping meanwhile: nobody has seen the invoice, so it can go
+                    Ok(quote) if shared.stopping.load(Ordering::SeqCst) => {
+                        if let Err(e) = sponsor.withdraw(&quote) {
+                            log::warn!("withdrawing quote {}: {e}", quote.quote_id);
+                        }
+                    }
                     Ok(quote) => {
                         last_trouble = None;
                         let id = quote.quote_id.clone();
@@ -271,6 +295,7 @@ fn run(
                 }
             }
             Ok(Command::Notify) => next_pass = next_pass.min(last_pass + MIN_PAUSE),
+            Ok(Command::Stop) => return sponsor,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return sponsor,
         }

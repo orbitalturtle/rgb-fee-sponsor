@@ -21,4 +21,6 @@ pub enum Error {
     QuoteMismatch(&'static str),
     #[error("child: {0}")]
     Child(String),
+    #[error("accepted a payment to invoice {0:?}, which has no quote")]
+    PaidWithoutQuote(Option<String>),
 }
