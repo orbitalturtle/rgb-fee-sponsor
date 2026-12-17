@@ -20,4 +20,4 @@ pub mod validator;
 
 pub use error::Error;
 pub use service::Service;
-pub use sponsor::{Quote, Report, SUBMIT_WINDOW_SECS, Sponsor, TransferState};
+pub use sponsor::{Quote, Report, SUBMIT_WINDOW_SECS, Sponsor, TransferState, coin_value};

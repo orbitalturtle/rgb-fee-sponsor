@@ -262,6 +262,12 @@ impl Sponsor {
         }
     }
 
+    /// Give up on the unpaid invoices of quotes we don't know. Returns how many.
+    pub fn withdraw_unknown_invoices(&mut self) -> Result<usize, Error> {
+        let quotes = &self.quotes;
+        self.wallet.withdraw_unknown(|id| quotes.contains_key(id))
+    }
+
     /// Change a transfer. Every change goes through here, so that it can be saved before it takes
     /// effect. Not at all if that fails.
     fn update(&mut self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<(), Error> {
@@ -695,7 +701,9 @@ fn double_spent(input: usize) -> TransferState {
     TransferState::Unpaid(Reject::InputMissing(input).to_string())
 }
 
-fn coin_value(fee_rate: u64, parent_vsize: u64) -> Amount {
+/// What a coin must be worth to pay for a parent of `parent_vsize` at `fee_rate`, and leave some
+/// change.
+pub fn coin_value(fee_rate: u64, parent_vsize: u64) -> Amount {
     Amount::from_sat(package_sats(fee_rate, parent_vsize).saturating_add(MIN_CHANGE_SATS))
 }
 

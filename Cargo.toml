@@ -12,12 +12,14 @@ publish = false
 rgb-lib = { git = "https://github.com/orbitalturtle/rgb-lib", rev = "03f05c1", default-features = false, features = ["electrum"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["net"] }

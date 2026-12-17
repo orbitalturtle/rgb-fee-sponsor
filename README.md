@@ -37,7 +37,83 @@ prints each state of the transfer, up to `settled`. It keeps serving until Ctrl-
 ready-made `curl` command for each request below. Nothing is kept between runs. Afterwards, stop the
 stack with `./regtest.sh stop`.
 
-This only runs on regtest for now. A program for testnet and mainnet will come later.
+### Initial setup
+
+The program only runs on regtest for now. It needs a Bitcoin Core 29+ node with `-txindex`, an
+Electrum indexer and an RGB proxy: `./regtest.sh start` runs all three, at the addresses
+`settings.example.toml` uses.
+
+It has two wallets:
+- the **pool**, whose BTC pays each package's fee;
+- the **RGB wallet**, where the asset payments arrive. It needs a little BTC too, for the UTXOs that
+  receive them.
+
+Both are hot wallets: the program keeps their keys in the data directory, since it signs TXs on its
+own, without asking you. Send them only the BTC they need.
+
+1. Copy the settings with `cp settings.example.toml settings.toml`, and adjust them as desired.
+2. Start it once: `cargo run -- settings.toml`. The first start makes new keys, in a file called
+   `mnemonic` in the data directory: back it up. It then prints the address of each wallet. It
+   keeps running after that: stop it once you have the addresses.
+3. Fund both wallets:
+    - Pool: about `coins` × `coin_sats`, both set in the `[pool]` section of `settings.toml`
+      (100,000 sats with the example settings), plus a little for the TX that splits it, in one
+      amount. The program splits it into coins of `coin_sats`, but only while fewer than half of
+      `coins` are that large: two large deposits with `coins = 4` would never be split.
+    - RGB wallet: about `rgb_utxos` × 1,000 sats, plus a fee (`rgb_utxos` is set in
+      `settings.toml`, 5 in the example). At each start the program makes the UTXOs its invoices
+      need, if some are missing, and warns if it can't.
+
+   On the regtest stack, `./regtest.sh fund <address> <btc>` sends BTC to an address and mines a
+   block, e.g. `./regtest.sh fund <pool address> 0.0011` and `./regtest.sh fund <RGB wallet address>
+   0.0001`.
+4. Add the assets to accept to `settings.toml`, each with its `asset_id` and a file holding its
+   contract. A wallet that has the asset can export that file (rgb-lib's `export_contract`). Only
+   NIA assets are supported.
+
+### Running the program
+
+```sh
+cargo run -- settings.toml
+```
+
+It loads the assets and makes the RGB wallet's UTXOs only when it starts: start it again after
+funding it or changing `settings.toml`. It serves the API at the `listen` address. Until the pool
+has a confirmed coin large enough, each pass logs `accepting no quotes:` with the reason,
+`server.info` shows `accepting_quotes: false`, and `quote.create` fails with `-1100`.
+
+After funding, quotes need two blocks: one for the deposit, then one for the TX that splits it,
+since only coins from a confirmed split are used. On regtest nothing mines on its own: once the
+program has started and logged `splitting the pool's coins`, run `./regtest.sh mine`. That block
+also confirms the RGB wallet's new UTXOs.
+
+The assets it earns stay in the RGB wallet: there is no command to send them out yet.
+
+The data directory holds the keys and the RGB wallet. They belong together: back up all of it, and
+never start from an old copy. The other settings are explained in `settings.example.toml`.
+
+### The pool's coins
+
+Each child spends a confirmed coin of its own. A version 3 child may have only one unconfirmed
+parent, the sender's TX, so it can't spend the change of another child before that confirms. One
+coin therefore funds one transfer per block, and `coins` is how many transfers can be funded in the
+same block.
+
+The program looks after the coins:
+- Every 10 minutes, or sooner once it runs out, it counts the free coins of at least `coin_sats`.
+  If fewer than half of `coins` are, it splits its largest coin into the missing ones, in one TX of
+  about 80 vB plus 31 vB per coin. Every other free coin below `coin_sats` goes into that TX too,
+  and can't fund a transfer until it confirms.
+- A child sends its change back to the pool. Once that confirms, it can fund another transfer if
+  it is large enough. But it is always below `coin_sats`, so it doesn't count towards `coins`, and
+  after about half of `coins` transfers the next split takes it in.
+
+To choose the settings in `[pool]`:
+- `coin_sats` must fund the largest TX (`max_parent_vsize`) at `max_fee_rate`. The program refuses
+  less, and says how much is needed. Larger coins leave change that can fund more transfers, but
+  more BTC sits idle.
+- More coins serve more transfers at the same time, and take more BTC: about `coins` × `coin_sats`,
+  plus some to split from later.
 
 ### Using the API
 
@@ -73,7 +149,7 @@ after an invoice expires before it lets go of it.
 
 ## Next steps
 
-Not yet: persistence, a binary to run, market fee rate and asset price.
+Not yet: persistence, market fee rate and asset price.
 
 Before the API can face the internet:
 
@@ -82,7 +158,7 @@ Before the API can face the internet:
 - A sender's proxy that accepts connections but never answers holds up each pass for up to 2 minutes,
   and all quotes with it: rgb-lib refreshes one transfer after another.
 - The fees received stay on the RGB wallet's UTXOs and fill them up. Once no slot is left, quotes
-  fail until the operator creates more UTXOs. The service will have to do that itself.
+  fail until the next start, which creates more UTXOs. The service will have to do that itself.
 - It needs a reverse proxy for TLS, timeouts on slow connections and, for wallets in a browser, CORS
   headers.
 - Listing the pool's coins reads the node's whole UTXO set, every 10 minutes and sometimes when the
