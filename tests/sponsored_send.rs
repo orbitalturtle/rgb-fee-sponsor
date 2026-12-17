@@ -1441,7 +1441,7 @@ fn parent_double_spent_before_submitting_is_not_paid() {
 }
 
 #[test]
-fn tx_is_not_unknown_while_the_node_indexes() {
+fn tx_is_not_unknown_while_the_node_indexes_or_starts() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let unknown = Txid::from_str(&"ab".repeat(32)).unwrap();
     assert_eq!(node().tx_confirmations(&unknown).unwrap(), None);
@@ -1452,6 +1452,13 @@ fn tx_is_not_unknown_while_the_node_indexes() {
         Some(reply.replace(done, busy))
     });
     assert!(indexing.tx_confirmations(&unknown).is_err());
+
+    let starting = node_behind(|request, reply| {
+        let loaded = r#""loaded":true"#;
+        assert!(reply.contains(loaded) || !request.contains("getmempoolinfo"));
+        Some(reply.replace(loaded, r#""loaded":false"#))
+    });
+    assert!(starting.tx_confirmations(&unknown).is_err());
 }
 
 /// The API of a running Fee Sponsor.

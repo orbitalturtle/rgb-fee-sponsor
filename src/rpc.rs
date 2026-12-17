@@ -113,12 +113,16 @@ impl BitcoindRpc {
     }
 
     /// Confirmations of a TX: `None` if unknown, 0 if in the mempool. Fails while the node is still
-    /// indexing blocks, since the TX may be in one of them.
+    /// indexing blocks or loading its mempool, since the TX may be in there.
     pub fn tx_confirmations(&self, txid: &Txid) -> Result<Option<u64>, Error> {
         match self.call("getrawtransaction", json!([txid.to_string(), true])) {
             Ok(res) => Ok(Some(res["confirmations"].as_u64().unwrap_or(0))),
             Err(Error::Rpc(e)) if e.contains("\"code\":-5,") && !e.contains("being indexed") => {
-                Ok(None)
+                // a node that has just started may not have read its mempool yet
+                match self.call("getmempoolinfo", json!([]))?["loaded"].as_bool() {
+                    Some(false) => Err(Error::Rpc("the mempool is still loading".to_string())),
+                    _ => Ok(None),
+                }
             }
             Err(e) => Err(e),
         }
