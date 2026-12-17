@@ -150,6 +150,8 @@ struct Party {
     online: Online,
     /// the proxy it sends through
     proxy: String,
+    /// how long its recipients have to accept a transfer
+    expiry_secs: u64,
 }
 
 impl Party {
@@ -172,6 +174,7 @@ impl Party {
             wallet,
             online,
             proxy: PROXY.to_string(),
+            expiry_secs: 3_600,
         };
         party.wait_confirmed_utxos();
         party
@@ -204,7 +207,7 @@ impl Party {
                 false,
                 0,
                 1,
-                now() + 3600,
+                now() + self.expiry_secs,
                 Some(self.proxy.clone()),
                 dry_run,
             )
@@ -546,6 +549,50 @@ fn underpaid_send_is_nacked() {
     assert!(known(&w));
     w.sponsor.forget_finished(0);
     assert!(!known(&w));
+}
+
+#[test]
+#[ignore = "takes over 5 minutes, the shortest expiry that rgb-lib allows"]
+fn transfer_that_another_recipient_refused_was_not_released() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let quote = w.sponsor.quote(&w.asset_id, 300).unwrap();
+    let picky = w
+        .bob
+        .wallet
+        .blind_receive(
+            Some(w.bob.online),
+            None,
+            Assignment::Fungible(TO_BOB),
+            ReceiveAmountPolicy::AtLeast,
+            now() + 86_400,
+            vec![PROXY.to_string()],
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    let too_little = blind_recipient(&picky, TO_BOB - 1);
+    w.sender.expiry_secs = 310;
+    let sent_at = now();
+    w.sender.send(
+        &w.asset_id,
+        vec![too_little, sponsor_recipient(&quote).unwrap()],
+    );
+    wait_for("accepted by us only", || {
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "acked"
+    });
+    let acked = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(!acked.released && acked.reason.is_none());
+    // we only learn of the refusal once the operation expires
+    while now() <= sent_at + 310 {
+        sleep(Duration::from_secs(1));
+    }
+    run_until(&mut w, &quote, |s| *s == TransferState::Failed);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(!report.released);
+    assert!(report.reason.unwrap().starts_with("another recipient"));
 }
 
 #[test]
@@ -964,6 +1011,9 @@ fn package_is_not_submitted_too_late() {
         TransferState::Expired
     );
     assert!(!in_mempool(&txid));
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(report.released);
+    assert_eq!(report.reason.unwrap(), "not broadcast in time");
 }
 
 #[test]
@@ -1601,13 +1651,16 @@ fn sponsored_send_over_the_api_settles() {
     let quote = api.quote(&asset_id, vsize);
     let limit = |name: &str| accepted[name].as_str().unwrap().parse::<u64>().unwrap();
     assert!((limit("min_fee_amount")..=limit("max_fee_amount")).contains(&quote.fee_amount));
-    assert_eq!(api.status(&quote), json!({"state": "quoted"}));
+    assert_eq!(
+        api.status(&quote),
+        json!({"state": "quoted", "released": false})
+    );
 
     let txid = sender.send(&asset_id, vec![to_bob, sponsor_recipient(&quote).unwrap()]);
     // the recipient hasn't accepted yet
     assert_eq!(
         api.wait_until(&quote, "acked", || {}),
-        json!({"state": "acked", "txid": txid.to_string()})
+        json!({"state": "acked", "released": false, "txid": txid.to_string()})
     );
     let submitted = api.wait_until(&quote, "submitted", || bob.refresh());
     assert_eq!(submitted["txid"], txid.to_string());
@@ -1622,6 +1675,7 @@ fn sponsored_send_over_the_api_settles() {
         settled,
         json!({
             "state": "settled",
+            "released": true,
             "txid": txid.to_string(),
             "child_txid": child.to_string(),
             "fee_rate": "2",

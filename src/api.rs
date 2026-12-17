@@ -240,7 +240,7 @@ fn report_json(report: &Report) -> Value {
         ("confirmations", report.confirmations.map(|c| c.to_string())),
         ("reason", report.reason.clone()),
     ];
-    let mut json = json!({"state": report.state});
+    let mut json = json!({"state": report.state, "released": report.released});
     for (name, value) in fields {
         if let Some(value) = value {
             json[name] = Value::String(value);
@@ -267,6 +267,7 @@ mod tests {
     fn service() -> Service {
         let submitted = Report {
             state: "submitted",
+            released: true,
             txid: Some(
                 "cbcc7a7e01884c0493372da517f21cf52d90bf9715868086a1bdbaea5ddde5f6"
                     .parse()
@@ -420,6 +421,7 @@ mod tests {
             call("transfer.status", known.clone())["result"],
             json!({
                 "state": "submitted",
+                "released": true,
                 "txid": "cbcc7a7e01884c0493372da517f21cf52d90bf9715868086a1bdbaea5ddde5f6",
                 "child_txid": "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0",
                 "fee_rate": "2",
