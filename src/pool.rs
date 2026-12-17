@@ -46,6 +46,7 @@ pub struct Coin {
 }
 
 pub struct Pool {
+    network: Network,
     secret: SecretKey,
     public: CompressedPublicKey,
     address: Address,
@@ -77,6 +78,11 @@ pub(crate) struct Split {
 }
 
 impl Pool {
+    /// The network its coins are on.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
     /// A pool whose key is derived from `seed` (PoC: the service will use the enclave signer).
     pub fn from_seed(seed: &[u8], network: Network, target: Target) -> Self {
         let secret = SecretKey::from_slice(sha256::Hash::hash(seed).as_byte_array())
@@ -88,6 +94,7 @@ impl Pool {
         .expect("compressed");
         let address = Address::p2wpkh(&public, network);
         Self {
+            network,
             secret,
             public,
             address,

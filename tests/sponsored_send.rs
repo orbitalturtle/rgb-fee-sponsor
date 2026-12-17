@@ -1651,6 +1651,13 @@ fn sponsored_send_over_the_api_settles() {
     let quote = api.quote(&asset_id, vsize);
     let limit = |name: &str| accepted[name].as_str().unwrap().parse::<u64>().unwrap();
     assert!((limit("min_fee_amount")..=limit("max_fee_amount")).contains(&quote.fee_amount));
+    // what a wallet works out without a quote is what the quote asks for
+    let number = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+    let terms = &assets["result"];
+    let price = &accepted["units_per_sat"];
+    let sats = (vsize + number(&terms["child_vsize"])) * number(&terms["fee_rate"]);
+    let estimate = (sats * number(&price["numerator"])).div_ceil(number(&price["denominator"]));
+    assert_eq!(estimate, quote.fee_amount);
     assert_eq!(
         api.status(&quote),
         json!({"state": "quoted", "released": false})

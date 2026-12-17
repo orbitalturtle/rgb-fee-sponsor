@@ -8,7 +8,7 @@ use std::{
 
 use rgb_lib::{
     TransferStatus,
-    bitcoin::{Amount, Transaction, Txid},
+    bitcoin::{Amount, Network, Transaction, Txid},
     wallet::Invoice,
 };
 
@@ -22,10 +22,13 @@ use crate::{
     validator::{Reject, check_parent},
 };
 
-/// How long after a quote the Fee Sponsor may still submit its package. rgb-lib only accepts a
-/// payment if the sender's proxy keeps the signed parent for at least 24 hours, so the broadcast
-/// deadline is always later than that. The hour less leaves time to confirm.
-pub const SUBMIT_WINDOW_SECS: u64 = 23 * 3600;
+/// rgb-lib NACKs a payment if the sender's proxy keeps the signed parent for less time than this
+/// after the operation expires (its `MIN_SENDER_RETENTION_GRACE_SECS`, which isn't public).
+pub const MIN_RETENTION_GRACE_SECS: u64 = 24 * 3600;
+
+/// How long after a quote the Fee Sponsor may still submit its package. The broadcast deadline is
+/// always later than [`MIN_RETENTION_GRACE_SECS`]. The hour less leaves time to confirm.
+pub const SUBMIT_WINDOW_SECS: u64 = MIN_RETENTION_GRACE_SECS - 3600;
 
 /// What a child leaves of its coin, above the dust limit.
 const MIN_CHANGE_SATS: u64 = 1_000;
@@ -364,6 +367,15 @@ impl Sponsor {
 
     pub fn pricing(&self) -> &Pricing {
         &self.pricing
+    }
+
+    pub fn network(&self) -> Network {
+        self.pool.network()
+    }
+
+    /// How long a quote is valid.
+    pub fn quote_ttl_secs(&self) -> u64 {
+        self.quote_ttl_secs
     }
 
     /// IDs of the assets accepted as payment.

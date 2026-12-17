@@ -12,7 +12,11 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{Error, Quote, Report, Service, pricing::MIN_PARENT_VSIZE, service::QuoteError};
+use crate::{
+    Error, MIN_RETENTION_GRACE_SECS, Quote, Report, Service,
+    pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE},
+    service::QuoteError,
+};
 
 const PROTOCOL_VERSION: &str = "0.1";
 
@@ -156,25 +160,44 @@ fn decimal(text: &str) -> Option<u64> {
 
 async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
     match call.method.as_str() {
-        "server.info" => Ok(json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "version": env!("CARGO_PKG_VERSION"),
-            "current_time": now().to_string(),
-            "accepting_quotes": service.accepting_quotes(),
-        })),
+        "server.info" => {
+            let terms = service.terms();
+            Ok(json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "version": env!("CARGO_PKG_VERSION"),
+                "network": terms.network.to_string(),
+                "current_time": now().to_string(),
+                "accepting_quotes": service.accepting_quotes(),
+                "quote_ttl_secs": terms.quote_ttl_secs.to_string(),
+                "min_retention_grace_secs": MIN_RETENTION_GRACE_SECS.to_string(),
+                "status_retention_secs": terms.keep_secs.to_string(),
+            }))
+        }
         "asset.list" => {
-            let (assets, max_vsize) = service.assets();
+            let (assets, terms) = service.assets();
+            let pricing = terms.pricing;
+            let (numerator, denominator) = pricing.units_per_sat;
             let assets: Vec<Value> = assets
                 .iter()
                 .map(|a| {
                     json!({
                         "asset_id": a.asset_id,
+                        "units_per_sat": {
+                            "numerator": numerator.to_string(),
+                            "denominator": denominator.to_string(),
+                        },
                         "min_fee_amount": a.min_fee_amount.to_string(),
                         "max_fee_amount": a.max_fee_amount.to_string(),
                     })
                 })
                 .collect();
-            Ok(json!({"assets": assets, "max_vsize": max_vsize.to_string()}))
+            Ok(json!({
+                "assets": assets,
+                "fee_rate": pricing.fee_rate.to_string(),
+                "child_vsize": CHILD_VSIZE.to_string(),
+                "min_vsize": MIN_PARENT_VSIZE.to_string(),
+                "max_vsize": pricing.max_vsize().to_string(),
+            }))
         }
         "quote.create" => {
             let [asset_id, vsize] = strings(&call.params, ["asset_id", "vsize"])?;
@@ -364,14 +387,27 @@ mod tests {
         let info = &reply["result"];
         assert_eq!(info["protocol_version"], "0.1");
         assert_eq!(info["accepting_quotes"], true);
+        assert_eq!(info["network"], "regtest");
+        assert_eq!(info["quote_ttl_secs"], "3600");
+        assert_eq!(info["min_retention_grace_secs"], "86400");
+        assert_eq!(info["status_retention_secs"], "604800");
         assert!(decimal(info["current_time"].as_str().unwrap()).unwrap() > 1_700_000_000);
 
         let asset = json!({
-            "asset_id": "rgb:usdt", "min_fee_amount": "450", "max_fee_amount": "2320"
+            "asset_id": "rgb:usdt",
+            "units_per_sat": {"numerator": "1", "denominator": "1"},
+            "min_fee_amount": "450",
+            "max_fee_amount": "2320",
         });
         assert_eq!(
             call("asset.list", json!({}))["result"],
-            json!({"assets": [asset], "max_vsize": "1000"})
+            json!({
+                "assets": [asset],
+                "fee_rate": "2",
+                "child_vsize": "160",
+                "min_vsize": "65",
+                "max_vsize": "1000",
+            })
         );
     }
 
