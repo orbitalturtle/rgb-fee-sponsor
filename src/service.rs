@@ -14,9 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rgb_lib::bitcoin::Network;
 use tokio::{sync::oneshot, time::timeout};
 
-use crate::{Error, Quote, Report, Sponsor, pricing::MIN_PARENT_VSIZE};
+use crate::{
+    Error, Quote, Report, Sponsor,
+    pricing::{MIN_PARENT_VSIZE, Pricing},
+};
 
 /// Requests that can wait for the sponsor.
 const MAX_WAITING: usize = 32;
@@ -60,6 +64,27 @@ pub struct Asset {
     pub max_fee_amount: u64,
 }
 
+/// What a wallet has to plan with. Only the fee rate changes while the sponsor runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Terms {
+    pub network: Network,
+    pub pricing: Pricing,
+    pub quote_ttl_secs: u64,
+    /// see [`Config::keep_secs`]
+    pub keep_secs: u64,
+}
+
+impl Terms {
+    fn new(sponsor: &Sponsor, config: &Config) -> Self {
+        Self {
+            network: sponsor.network(),
+            pricing: *sponsor.pricing(),
+            quote_ttl_secs: sponsor.quote_ttl_secs(),
+            keep_secs: config.keep_secs,
+        }
+    }
+}
+
 /// Why there is no quote.
 #[derive(Debug)]
 pub enum QuoteError {
@@ -80,15 +105,25 @@ enum Command {
 }
 
 /// What the sponsor last published.
-#[derive(Default)]
 struct Published {
     accepting_quotes: bool,
+    terms: Terms,
+    /// empty until the first pass
     assets: Vec<Asset>,
-    max_vsize: u64,
     reports: HashMap<String, Report>,
 }
 
-#[derive(Default)]
+impl Published {
+    fn new(terms: Terms) -> Self {
+        Self {
+            accepting_quotes: false,
+            terms,
+            assets: vec![],
+            reports: HashMap::new(),
+        }
+    }
+}
+
 struct Shared {
     published: RwLock<Published>,
     /// a notification is waiting: one is enough
@@ -105,15 +140,18 @@ pub struct Service {
 impl Service {
     /// Run the sponsor. The thread gives it back once it stops.
     pub fn start(sponsor: Sponsor, config: Config) -> (Self, JoinHandle<Sponsor>) {
-        let (service, commands) = Self::new();
+        let (service, commands) = Self::new(Published::new(Terms::new(&sponsor, &config)));
         let shared = service.shared.clone();
         let thread = thread::spawn(move || run(sponsor, config, &commands, &shared));
         (service, thread)
     }
 
-    fn new() -> (Self, Receiver<Command>) {
+    fn new(published: Published) -> (Self, Receiver<Command>) {
         let (commands, received) = sync_channel(MAX_WAITING);
-        let shared = Arc::default();
+        let shared = Arc::new(Shared {
+            published: RwLock::new(published),
+            notified: AtomicBool::new(false),
+        });
         (Self { commands, shared }, received)
     }
 
@@ -123,10 +161,14 @@ impl Service {
         self.shared.published.read().expect("lock").accepting_quotes
     }
 
-    /// The accepted assets, and the largest parent to quote for.
-    pub fn assets(&self) -> (Vec<Asset>, u64) {
+    pub fn terms(&self) -> Terms {
+        self.shared.published.read().expect("lock").terms
+    }
+
+    /// The accepted assets, and the terms their fees are for.
+    pub fn assets(&self) -> (Vec<Asset>, Terms) {
         let published = self.shared.published.read().expect("lock");
-        (published.assets.clone(), published.max_vsize)
+        (published.assets.clone(), published.terms)
     }
 
     /// Where a transfer is. `None` if we don't know the quote.
@@ -226,6 +268,7 @@ fn run(
             let trouble = last_trouble.is_some_and(|at| at.elapsed() < RETRY);
             publish(
                 &sponsor,
+                &config,
                 passed.is_ok() && ready.is_ok() && !trouble,
                 shared,
             );
@@ -284,18 +327,17 @@ fn quote(sponsor: &mut Sponsor, asset_id: &str, vsize: u64) -> Result<Quote, Err
     sponsor.quote(asset_id, vsize)
 }
 
-fn publish(sponsor: &Sponsor, accepting_quotes: bool, shared: &Shared) {
+fn publish(sponsor: &Sponsor, config: &Config, accepting_quotes: bool, shared: &Shared) {
     let pricing = sponsor.pricing();
-    let max_vsize = pricing.max_vsize();
     let assets = sponsor.assets().iter().map(|asset_id| Asset {
         asset_id: asset_id.clone(),
         min_fee_amount: pricing.asset_fee(MIN_PARENT_VSIZE),
-        max_fee_amount: pricing.asset_fee(max_vsize),
+        max_fee_amount: pricing.asset_fee(pricing.max_vsize()),
     });
     let published = Published {
         accepting_quotes,
+        terms: Terms::new(sponsor, config),
         assets: assets.collect(),
-        max_vsize,
         reports: sponsor.reports(),
     };
     *shared.published.write().expect("lock") = published;
@@ -305,22 +347,35 @@ fn publish(sponsor: &Sponsor, accepting_quotes: bool, shared: &Shared) {
 pub(crate) mod tests {
     use super::*;
 
+    fn terms() -> Terms {
+        Terms {
+            network: Network::Regtest,
+            pricing: Pricing {
+                fee_rate: 2,
+                max_fee_rate: 50,
+                units_per_sat: (1, 1),
+                max_parent_vsize: 1_000,
+            },
+            quote_ttl_secs: 3_600,
+            keep_secs: 604_800,
+        }
+    }
+
     /// A service whose sponsor only answers quote requests, with `answer`.
     pub(crate) fn fake(
         reports: HashMap<String, Report>,
         answer: impl Fn(&str, u64) -> Result<Quote, Error> + Send + 'static,
     ) -> Service {
-        let (service, commands) = Service::new();
-        *service.shared.published.write().unwrap() = Published {
+        let (service, commands) = Service::new(Published {
             accepting_quotes: true,
+            terms: terms(),
             assets: vec![Asset {
                 asset_id: "rgb:usdt".to_string(),
                 min_fee_amount: 450,
                 max_fee_amount: 2_320,
             }],
-            max_vsize: 1_000,
             reports,
-        };
+        });
         thread::spawn(move || {
             for command in commands {
                 if let Command::Quote {
@@ -350,7 +405,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifications_are_merged() {
-        let (service, commands) = Service::new();
+        let (service, commands) = Service::new(Published::new(terms()));
         let reports = [("open", "quoted"), ("done", "settled")];
         service.shared.published.write().unwrap().reports =
             reports.map(|(id, s)| (id.to_string(), report(s))).into();
@@ -366,7 +421,7 @@ pub(crate) mod tests {
 
     #[test]
     fn quote_requests_beyond_the_queue_are_refused() {
-        let (service, commands) = Service::new();
+        let (service, commands) = Service::new(Published::new(terms()));
         for _ in 0..MAX_WAITING {
             service.commands.try_send(Command::Notify).unwrap();
         }
