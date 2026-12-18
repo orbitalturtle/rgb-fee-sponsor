@@ -20,6 +20,8 @@ max_fee_rate = 20
 units_per_sat = [1, 1]
 # vB, the largest transaction to sponsor
 max_parent_vsize = 1000
+# sats, the largest top-up to send a sender with a quote (0 for none)
+max_topup_sats = 10000
 
 # The BTC coins that pay the fees: how many to keep ready, and their size
 [pool]

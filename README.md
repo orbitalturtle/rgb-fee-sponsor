@@ -12,7 +12,7 @@ output and a pool UTXO and pays for both.
 
 | Module | Role |
 | --- | --- |
-| `pricing` | Package price: (parent + child vsize) × fee rate, in the asset |
+| `pricing` | Package price: (parent + child vsize) × fee rate, plus any top-up, in the asset |
 | `validator` | Checks on the released parent before any BTC is spent (pure) |
 | `fee_wallet` | The RGB wallet: per-quote AtLeast invoices, refresh, released parent |
 | `pool` | Confirmed BTC UTXOs that fund children, split from larger ones ahead of time |
@@ -67,9 +67,9 @@ curl -s http://127.0.0.1:3200/json-rpc -H 'Content-Type: application/json' \
 | Method | Params | Returns |
 | --- | --- | --- |
 | `server.info` | | Version, network, the times to plan with, and whether new quotes are accepted |
-| `asset.list` | | Assets accepted as payment, with their prices and what is needed to estimate a fee |
-| `quote.create` | `asset_id`, `vsize` | The fee in the asset and the invoice to pay it to |
-| `transfer.status` | `quote_id` | State, whether the signed parent was released, TXIDs, fee rate and confirmations |
+| `asset.list` | | Assets accepted as payment, with their prices, what is needed to estimate a fee, and the top-up terms |
+| `quote.create` | `asset_id`, `vsize`, optional `topup_sats` and `topup_address` | The fee in the asset and the invoice to pay it to |
+| `transfer.status` | `quote_id` | State, whether the signed parent was released, TXIDs (top-up included), fee rate and confirmations |
 | `transfer.notify` | `quote_id` | `true`. Makes the Fee Sponsor check for the payment at once |
 
 To pay for a quote, a wallet adds its invoice as one more recipient of the send and sends with fee

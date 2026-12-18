@@ -6,6 +6,13 @@ use crate::Error;
 /// output come to about 151 vB.
 pub const CHILD_VSIZE: u64 = 160;
 
+/// What a top-up output adds to the child: a P2TR output, the largest single-key one.
+pub const TOPUP_VSIZE: u64 = 43;
+
+/// Upper bound on a TX that sends a top-up on its own: one P2WPKH pool input, the top-up output and
+/// a P2WPKH change output come to about 154 vB.
+pub const TOPUP_TX_VSIZE: u64 = 160;
+
 /// The largest version 3 (TRUC) transaction that nodes relay, in vbytes.
 pub const TRUC_MAX_VSIZE: u64 = 10_000;
 
@@ -25,6 +32,8 @@ pub struct Pricing {
     pub units_per_sat: (u64, u64),
     /// largest parent to quote for, in vbytes; `TRUC_MAX_VSIZE` applies if this is higher
     pub max_parent_vsize: u64,
+    /// the most sats we send a sender with a quote, 0 for none
+    pub max_topup_sats: u64,
 }
 
 impl Pricing {
@@ -58,19 +67,23 @@ impl Pricing {
         self.fee_rate.min(self.max_fee_rate)
     }
 
-    /// The fee in the asset for a parent of `parent_vsize`, rounded up. Capped at `u64::MAX`, more
-    /// than anybody can pay, rather than wrapping around to a small fee.
-    pub fn asset_fee(&self, parent_vsize: u64) -> u64 {
+    /// The fee in the asset for a parent of `parent_vsize` and a top-up of `topup_sats`, rounded
+    /// up. Capped at `u64::MAX`, more than anybody can pay, rather than wrapping around to a small
+    /// fee.
+    pub fn asset_fee(&self, parent_vsize: u64, topup_sats: Option<u64>) -> u64 {
         let (num, den) = self.units_per_sat;
-        let fee = (u128::from(package_sats(self.fee_rate, parent_vsize)) * u128::from(num))
-            .div_ceil(u128::from(den));
+        let sats = package_sats(self.fee_rate, parent_vsize, topup_sats.is_some())
+            .saturating_add(topup_sats.unwrap_or(0));
+        let fee = (u128::from(sats) * u128::from(num)).div_ceil(u128::from(den));
         u64::try_from(fee).unwrap_or(u64::MAX)
     }
 }
 
-/// Sats the child pays for a parent of `parent_vsize`, since the parent pays none.
-pub fn package_sats(fee_rate: u64, parent_vsize: u64) -> u64 {
-    fee_rate.saturating_mul(parent_vsize.saturating_add(CHILD_VSIZE))
+/// Fee in sats the child pays for a parent of `parent_vsize`, since the parent pays none. With a
+/// top-up the child is larger.
+pub fn package_sats(fee_rate: u64, parent_vsize: u64, topup: bool) -> u64 {
+    let child_vsize = CHILD_VSIZE + if topup { TOPUP_VSIZE } else { 0 };
+    fee_rate.saturating_mul(parent_vsize.saturating_add(child_vsize))
 }
 
 #[cfg(test)]
@@ -84,17 +97,21 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 3),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
-        assert_eq!(package_sats(p.fee_rate, 200), 720);
-        assert_eq!(p.asset_fee(200), 240);
-        assert_eq!(p.asset_fee(201), 241);
+        assert_eq!(package_sats(p.fee_rate, 200, false), 720);
+        assert_eq!(p.asset_fee(200, None), 240);
+        assert_eq!(p.asset_fee(201, None), 241);
+        // a top-up adds its sats and its output
+        assert_eq!(package_sats(p.fee_rate, 200, true), 806);
+        assert_eq!(p.asset_fee(200, Some(3_000)), 1_269);
 
         // an asset with many decimals
         let mut p = p;
         p.units_per_sat = (u64::MAX / 100, 1);
-        assert_eq!(p.asset_fee(200), u64::MAX);
+        assert_eq!(p.asset_fee(200, None), u64::MAX);
         p.units_per_sat = (u64::MAX, u64::MAX);
-        assert_eq!(p.asset_fee(200), 720);
+        assert_eq!(p.asset_fee(200, None), 720);
     }
 
     #[test]
@@ -104,6 +121,7 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 1),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
         assert!(p.check_parent_vsize(1_000).is_ok());
         assert!(matches!(
@@ -126,6 +144,7 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 1),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
         assert!(p.check_fee_rate().is_ok());
         p.fee_rate = 51;

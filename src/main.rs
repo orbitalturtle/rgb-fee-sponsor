@@ -79,6 +79,8 @@ struct PricingSettings {
     max_fee_rate: u64,
     units_per_sat: (u64, u64),
     max_parent_vsize: u64,
+    #[serde(default)]
+    max_topup_sats: u64,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +202,7 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
             max_fee_rate: pricing.max_fee_rate,
             units_per_sat: pricing.units_per_sat,
             max_parent_vsize: pricing.max_parent_vsize,
+            max_topup_sats: pricing.max_topup_sats,
         },
         settings.quote_ttl_secs,
         SUBMIT_WINDOW_SECS,

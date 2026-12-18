@@ -19,6 +19,8 @@ pub enum Error {
     UnknownQuote(String),
     #[error("the quote's {0} does not match its invoice")]
     QuoteMismatch(&'static str),
+    #[error("invalid top-up {field}: {reason}")]
+    InvalidTopup { field: &'static str, reason: String },
     #[error("child: {0}")]
     Child(String),
 }

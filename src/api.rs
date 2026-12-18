@@ -13,8 +13,8 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, MIN_RETENTION_GRACE_SECS, Quote, Report, Service,
-    pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE},
+    Error, MIN_RETENTION_GRACE_SECS, Quote, Report, Service, TopupRequest,
+    pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
     service::QuoteError,
 };
 
@@ -152,6 +152,28 @@ fn strings<'a, const N: usize>(
     Ok(names.map(|n| string(n).expect("checked")))
 }
 
+/// The optional top-up of a quote request: `topup_sats` and `topup_address`, both or neither.
+fn topup(params: &Map<String, Value>) -> Result<Option<TopupRequest>, Failure> {
+    let given = |name: &str| params.get(name).is_some_and(|v| !v.is_null());
+    match (given("topup_sats"), given("topup_address")) {
+        (false, false) => Ok(None),
+        (true, false) => Err(Failure::with(
+            -1300,
+            "Missing",
+            json!({"fields": ["topup_address"]}),
+        )),
+        (false, true) => Err(invalid(&["topup_address"])),
+        (true, true) => {
+            let [sats, address] = strings(params, ["topup_sats", "topup_address"])?;
+            let sats = decimal(sats).ok_or_else(|| invalid(&["topup_sats"]))?;
+            Ok(Some(TopupRequest {
+                sats,
+                address: address.to_string(),
+            }))
+        }
+    }
+}
+
 /// A decimal string. `parse` alone would also take a plus sign.
 fn decimal(text: &str) -> Option<u64> {
     let digits = text.bytes().all(|b| b.is_ascii_digit());
@@ -195,6 +217,8 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "assets": assets,
                 "fee_rate": pricing.fee_rate.to_string(),
                 "child_vsize": CHILD_VSIZE.to_string(),
+                "topup_vsize": TOPUP_VSIZE.to_string(),
+                "max_topup_sats": pricing.max_topup_sats.to_string(),
                 "min_vsize": MIN_PARENT_VSIZE.to_string(),
                 "max_vsize": pricing.max_vsize().to_string(),
             }))
@@ -204,7 +228,8 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
             let vsize = decimal(vsize)
                 .filter(|v| *v >= MIN_PARENT_VSIZE)
                 .ok_or_else(|| invalid(&["vsize"]))?;
-            let quote = service.quote(asset_id, vsize).await;
+            let topup = topup(&call.params)?;
+            let quote = service.quote(asset_id, vsize, topup).await;
             quote.map(|q| quote_json(&q)).map_err(quote_failure)
         }
         "transfer.status" => {
@@ -224,14 +249,18 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
 }
 
 fn quote_json(quote: &Quote) -> Value {
-    json!({
+    let mut json = json!({
         "quote_id": quote.quote_id,
         "asset_id": quote.asset_id,
         "fee_amount": quote.fee_amount.to_string(),
         "invoice": quote.invoice.invoice_string(),
         "max_vsize": quote.max_vsize.to_string(),
         "expires_at": quote.expires_at.to_string(),
-    })
+    });
+    if let Some(topup) = &quote.topup {
+        json["topup_sats"] = Value::String(topup.sats.to_string());
+    }
+    json
 }
 
 fn quote_failure(error: QuoteError) -> Failure {
@@ -244,6 +273,7 @@ fn quote_failure(error: QuoteError) -> Failure {
             "Transaction too large",
             json!({"max_vsize": max.to_string()}),
         ),
+        QuoteError::Refused(Error::InvalidTopup { field, .. }) => invalid(&[field]),
         QuoteError::Busy => Failure::with(
             -1103,
             "Too many requests",
@@ -262,6 +292,7 @@ fn report_json(report: &Report) -> Value {
         ("fee_rate", report.fee_rate.map(|r| r.to_string())),
         ("confirmations", report.confirmations.map(|c| c.to_string())),
         ("reason", report.reason.clone()),
+        ("topup_txid", report.topup_txid.map(|t| t.to_string())),
     ];
     let mut json = json!({"state": report.state, "released": report.released});
     for (name, value) in fields {
@@ -304,9 +335,14 @@ mod tests {
             fee_rate: Some(2),
             confirmations: Some(0),
             reason: None,
+            topup_txid: None,
         };
         let reports = HashMap::from([("known".to_string(), submitted)]);
-        fake(reports, |asset_id, vsize| match (asset_id, vsize) {
+        fake(reports, |asset_id, vsize, topup| match (asset_id, vsize) {
+            _ if topup.is_some_and(|t| t.sats > 10_000) => Err(Error::InvalidTopup {
+                field: "topup_sats",
+                reason: "too many".to_string(),
+            }),
             ("rgb:usdt", 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
             ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
             _ => Err(Error::AssetNotAccepted(asset_id.to_string())),
@@ -405,6 +441,8 @@ mod tests {
                 "assets": [asset],
                 "fee_rate": "2",
                 "child_vsize": "160",
+                "topup_vsize": "43",
+                "max_topup_sats": "10000",
                 "min_vsize": "65",
                 "max_vsize": "1000",
             })
@@ -448,6 +486,39 @@ mod tests {
             (-1102, json!({"max_vsize": "1000"}))
         );
         assert_eq!(sized("rgb:usdt", "300"), (-1100, Value::Null));
+
+        let topped_up = |extra: Value| {
+            let mut params = json!({"asset_id": "rgb:usdt", "vsize": "300"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            quote(params)
+        };
+        assert_eq!(
+            topped_up(json!({"topup_sats": "3000"})),
+            (-1300, fields(&["topup_address"]))
+        );
+        assert_eq!(
+            topped_up(json!({"topup_address": "bcrt1p..."})),
+            (-1200, fields(&["topup_address"]))
+        );
+        for sats in [json!(3000), json!("3e3"), json!("-1")] {
+            assert_eq!(
+                topped_up(json!({"topup_sats": sats, "topup_address": "bcrt1p..."})),
+                (-1200, fields(&["topup_sats"])),
+                "{sats}"
+            );
+        }
+        assert_eq!(
+            topped_up(json!({"topup_sats": "10001", "topup_address": "bcrt1p..."})),
+            (-1200, fields(&["topup_sats"]))
+        );
+        // past the checks, to the sponsor
+        assert_eq!(
+            topped_up(json!({"topup_sats": "3000", "topup_address": "bcrt1p..."})),
+            (-1100, Value::Null)
+        );
     }
 
     #[test]

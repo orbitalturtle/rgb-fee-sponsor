@@ -3,21 +3,22 @@
 
 use std::{
     collections::HashMap,
+    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use rgb_lib::{
     TransferStatus,
-    bitcoin::{Amount, Network, Transaction, Txid},
+    bitcoin::{Address, Amount, Network, ScriptBuf, Transaction, TxOut, Txid},
     wallet::Invoice,
 };
 
 use crate::{
     Error,
-    child::build_child,
+    child::{build_child, build_topup},
     fee_wallet::{self, FeeWallet},
     pool::{Coin, Pool},
-    pricing::{CHILD_VSIZE, Pricing, package_sats},
+    pricing::{CHILD_VSIZE, Pricing, TOPUP_TX_VSIZE, TOPUP_VSIZE, package_sats},
     rpc::BitcoindRpc,
     validator::{Reject, check_parent},
 };
@@ -49,6 +50,32 @@ pub struct Quote {
     pub max_vsize: u64,
     /// UNIX timestamp in seconds, the same as the invoice's expiry
     pub expires_at: u64,
+    /// sats our child also sends the sender, priced into `fee_amount`
+    pub topup: Option<Topup>,
+}
+
+/// Sats the Fee Sponsor sends the sender with a transfer, for its later ones: they fund the outputs
+/// of witness invoices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topup {
+    pub sats: u64,
+    pub script_pubkey: ScriptBuf,
+}
+
+impl Topup {
+    fn output(&self) -> TxOut {
+        TxOut {
+            value: Amount::from_sat(self.sats),
+            script_pubkey: self.script_pubkey.clone(),
+        }
+    }
+}
+
+/// A top-up as a wallet asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopupRequest {
+    pub sats: u64,
+    pub address: String,
 }
 
 /// Where a sponsored transfer is. [`Report`] has the finer states that the API shows.
@@ -136,6 +163,8 @@ pub struct Report {
     pub confirmations: Option<u64>,
     /// why the Fee Sponsor didn't pay, or the transfer expired
     pub reason: Option<String>,
+    /// the TX that sends the top-up: our child, or one of its own if somebody else's child paid
+    pub topup_txid: Option<Txid>,
 }
 
 #[derive(Clone)]
@@ -156,6 +185,9 @@ pub(crate) struct Entry {
     /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
     /// lost
     pub package: Option<Package>,
+    /// the TX that sends the top-up on its own, and the coin it spends, which stays reserved until
+    /// the TX confirms
+    pub topup_sent: Option<(Transaction, Option<Coin>)>,
 }
 
 impl Entry {
@@ -181,7 +213,19 @@ impl Entry {
             fee_rate: None,
             confirmations: None,
             reason: None,
+            topup_txid: None,
         };
+        if self.quote.topup.is_some() {
+            report.topup_txid = match &self.state {
+                TransferState::Submitted { child_txid, .. } => Some(*child_txid),
+                TransferState::Confirmed { child_txid, .. }
+                | TransferState::Settled { child_txid, .. } => child_txid.or_else(|| {
+                    let sent = self.topup_sent.as_ref();
+                    sent.map(|(tx, _)| tx.compute_txid())
+                }),
+                _ => None,
+            };
+        }
         report.state = match &self.state {
             TransferState::Quoted => self.progress.name(),
             // once we have accepted the payment, only the others or the deadline can fail it
@@ -240,10 +284,12 @@ impl Package {
         child.map(|c| c.fee_rate)
     }
 
-    /// The highest fee rate the coin can pay, in sat/vB.
-    fn max_fee_rate(&self) -> u64 {
+    /// The highest fee rate the coin can pay, in sat/vB, after `topup`.
+    fn max_fee_rate(&self, topup: Option<&Topup>) -> u64 {
         let sats = self.coin.value.to_sat().saturating_sub(MIN_CHANGE_SATS);
-        sats / (self.parent.vsize() as u64 + CHILD_VSIZE)
+        let sats = sats.saturating_sub(topup.map_or(0, |t| t.sats));
+        let topup_vsize = if topup.is_some() { TOPUP_VSIZE } else { 0 };
+        sats / (self.parent.vsize() as u64 + CHILD_VSIZE + topup_vsize)
     }
 }
 
@@ -334,7 +380,7 @@ impl Sponsor {
     /// the node's whole UTXO set, as [`Sponsor::quote`] can.
     pub fn check_ready(&mut self, parent_vsize: u64) -> Result<(), Error> {
         self.pricing.check_fee_rate()?;
-        let coin_value = self.coin_value(parent_vsize);
+        let coin_value = self.coin_value(parent_vsize, None);
         if !self.pool.has_known_coin(&self.bitcoind_rpc, coin_value)? {
             return Err(Error::NoFunds(coin_value.to_sat()));
         }
@@ -383,13 +429,26 @@ impl Sponsor {
     /// Fails if the pool has no coin free that could pay for it now. The coin isn't reserved, or
     /// quotes that nobody pays would use up the pool.
     pub fn quote(&mut self, asset_id: &str, parent_vsize: u64) -> Result<Quote, Error> {
+        self.quote_topup(asset_id, parent_vsize, None)
+    }
+
+    /// Like [`Sponsor::quote`], with our child also sending the sender `topup`.
+    pub fn quote_topup(
+        &mut self,
+        asset_id: &str,
+        parent_vsize: u64,
+        topup: Option<&TopupRequest>,
+    ) -> Result<Quote, Error> {
         self.check_request(asset_id, parent_vsize)?;
+        let topup = topup.map(|t| self.check_topup(t)).transpose()?;
         self.pricing.check_fee_rate()?;
-        let coin_value = self.coin_value(parent_vsize);
+        let coin_value = self.coin_value(parent_vsize, topup.as_ref());
         if !self.pool.has_coin(&self.bitcoind_rpc, coin_value)? {
             return Err(Error::NoFunds(coin_value.to_sat()));
         }
-        let fee_amount = self.pricing.asset_fee(parent_vsize);
+        let fee_amount = self
+            .pricing
+            .asset_fee(parent_vsize, topup.as_ref().map(|t| t.sats));
         let quoted_at = now();
         let expires_at = quoted_at + self.quote_ttl_secs;
         let data = self.wallet.invoice(asset_id, fee_amount, expires_at)?;
@@ -400,6 +459,7 @@ impl Sponsor {
             invoice: Invoice::new(data.invoice)?,
             max_vsize: parent_vsize,
             expires_at,
+            topup,
         };
         let entry = Entry {
             quote: quote.clone(),
@@ -411,9 +471,30 @@ impl Sponsor {
             fee_rate: None,
             confirmations: 0,
             package: None,
+            topup_sent: None,
         };
         self.quotes.insert(quote.quote_id.clone(), entry);
         Ok(quote)
+    }
+
+    /// Refuse a top-up we would not send.
+    fn check_topup(&self, request: &TopupRequest) -> Result<Topup, Error> {
+        let invalid = |field, reason: String| Error::InvalidTopup { field, reason };
+        let address = Address::from_str(&request.address)
+            .map_err(|e| invalid("topup_address", e.to_string()))?
+            .require_network(self.pool.network())
+            .map_err(|e| invalid("topup_address", e.to_string()))?;
+        let script_pubkey = address.script_pubkey();
+        let min = script_pubkey.minimal_non_dust().to_sat();
+        let max = self.pricing.max_topup_sats;
+        if !(min..=max).contains(&request.sats) {
+            let reason = format!("{} sats, not between {min} and {max}", request.sats);
+            return Err(invalid("topup_sats", reason));
+        }
+        Ok(Topup {
+            sats: request.sats,
+            script_pubkey,
+        })
     }
 
     pub fn status(&self, quote_id: &str) -> Result<&TransferState, Error> {
@@ -449,7 +530,8 @@ impl Sponsor {
                 _ => Ok(()),
             });
             let counted = self.count_confirmations(&id);
-            if let Err(e) = advanced.and(counted) {
+            let topped_up = self.send_topup(&id);
+            if let Err(e) = advanced.and(counted).and(topped_up) {
                 errors.insert(id, e);
             }
         }
@@ -466,6 +548,59 @@ impl Sponsor {
             }
         }
         Ok(())
+    }
+
+    /// Send the top-up on its own once somebody else's child got the parent mined without it, and
+    /// again if the node dropped it.
+    fn send_topup(&mut self, id: &str) -> Result<(), Error> {
+        let entry = &self.quotes[id];
+        let Some(topup) = entry.quote.topup.as_ref().map(Topup::output) else {
+            return Ok(());
+        };
+        if !matches!(
+            entry.state,
+            TransferState::Confirmed {
+                child_txid: None,
+                ..
+            } | TransferState::Settled {
+                child_txid: None,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        match entry.topup_sent.clone() {
+            None => {}
+            Some((_, None)) => return Ok(()),
+            Some((tx, Some(coin))) => {
+                match self.bitcoind_rpc.tx_confirmations(&tx.compute_txid())? {
+                    Some(0) => {}
+                    Some(_) => {
+                        self.update(id, |e| e.topup_sent = Some((tx, None)))?;
+                        self.pool.release(&coin);
+                    }
+                    None => self.bitcoind_rpc.send_raw_transaction(&tx)?,
+                }
+                return Ok(());
+            }
+        }
+        let fee_rate = self.pricing.paid_fee_rate();
+        let fee = Amount::from_sat(fee_rate.saturating_mul(TOPUP_TX_VSIZE));
+        let min = topup.value + fee + Amount::from_sat(MIN_CHANGE_SATS);
+        let coin = self.pool.take(&self.bitcoind_rpc, min, min)?;
+        let tx = match build_topup(&coin, &self.pool, &topup, fee) {
+            Ok(tx) => tx,
+            Err(e) => {
+                self.pool.release(&coin);
+                return Err(e);
+            }
+        };
+        // saved before sending, in case the reply is lost or we stop
+        if let Err(e) = self.update(id, |e| e.topup_sent = Some((tx.clone(), Some(coin)))) {
+            self.pool.release(&coin);
+            return Err(e);
+        }
+        self.bitcoind_rpc.send_raw_transaction(&tx)
     }
 
     fn advance(&mut self, id: &str) -> Result<Option<TransferState>, Error> {
@@ -651,7 +786,8 @@ impl Sponsor {
                 child_txid,
             })
         };
-        let fee_rate = self.pricing.paid_fee_rate().min(package.max_fee_rate());
+        let max_fee_rate = package.max_fee_rate(entry.quote.topup.as_ref());
+        let fee_rate = self.pricing.paid_fee_rate().min(max_fee_rate);
         // once our wallet has given up on the transfer, we would pay more for nothing
         if fee_rate > last.fee_rate && !self.has_failed(id)? {
             return self.submit_child(id, fee_rate).map(submitted);
@@ -676,18 +812,19 @@ impl Sponsor {
         Ok(transfer.is_some_and(|t| fee_wallet::is_failed(&t)))
     }
 
-    /// What a coin must be worth to pay for a parent of `parent_vsize` and leave some change.
-    fn coin_value(&self, parent_vsize: u64) -> Amount {
-        coin_value(self.pricing.paid_fee_rate(), parent_vsize)
+    /// What a coin must be worth to pay for a parent of `parent_vsize` and `topup`, and leave some
+    /// change.
+    fn coin_value(&self, parent_vsize: u64, topup: Option<&Topup>) -> Amount {
+        coin_value(self.pricing.paid_fee_rate(), parent_vsize, topup)
     }
 
     fn fund_and_submit(&mut self, id: &str, parent: &Transaction) -> Result<TransferState, Error> {
         let vsize = parent.vsize() as u64;
+        let topup = self.quotes[id].quote.topup.clone();
         // with room to raise the fee, if possible
-        let wanted = coin_value(self.pricing.max_fee_rate, vsize);
-        let coin = self
-            .pool
-            .take(&self.bitcoind_rpc, self.coin_value(vsize), wanted)?;
+        let wanted = coin_value(self.pricing.max_fee_rate, vsize, topup.as_ref());
+        let min = self.coin_value(vsize, topup.as_ref());
+        let coin = self.pool.take(&self.bitcoind_rpc, min, wanted)?;
         let package = Package {
             parent: parent.clone(),
             coin,
@@ -711,10 +848,18 @@ impl Sponsor {
 
     /// Submit the package of `id` with a new child paying `fee_rate`, which replaces the last one.
     fn submit_child(&mut self, id: &str, fee_rate: u64) -> Result<Txid, Error> {
-        let package = self.quotes[id].package.as_ref().expect("funded");
+        let entry = &self.quotes[id];
+        let topup = entry.quote.topup.as_ref().map(Topup::output);
+        let package = entry.package.as_ref().expect("funded");
         let parent = package.parent.clone();
-        let fee = package_sats(fee_rate, parent.vsize() as u64);
-        let tx = build_child(&parent, &package.coin, &self.pool, Amount::from_sat(fee))?;
+        let fee = package_sats(fee_rate, parent.vsize() as u64, topup.is_some());
+        let tx = build_child(
+            &parent,
+            &package.coin,
+            &self.pool,
+            Amount::from_sat(fee),
+            topup.as_ref(),
+        )?;
         let txid = tx.compute_txid();
         let child = Child {
             tx: tx.clone(),
@@ -734,8 +879,10 @@ fn double_spent(input: usize) -> TransferState {
     TransferState::Unpaid(Reject::InputMissing(input).to_string())
 }
 
-fn coin_value(fee_rate: u64, parent_vsize: u64) -> Amount {
-    Amount::from_sat(package_sats(fee_rate, parent_vsize).saturating_add(MIN_CHANGE_SATS))
+fn coin_value(fee_rate: u64, parent_vsize: u64, topup: Option<&Topup>) -> Amount {
+    let fee = package_sats(fee_rate, parent_vsize, topup.is_some());
+    let topup = topup.map_or(0, |t| t.sats);
+    Amount::from_sat(fee.saturating_add(topup).saturating_add(MIN_CHANGE_SATS))
 }
 
 fn now() -> u64 {

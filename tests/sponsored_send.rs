@@ -19,7 +19,7 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, TransferState, api,
+    Error, Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, TopupRequest, TransferState, api,
     child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
@@ -31,7 +31,7 @@ use rgb_fee_sponsor::{
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
     bitcoin::{
-        Amount, Network, Psbt, TxOut, Txid, Witness,
+        Address, Amount, Network, Psbt, ScriptBuf, Transaction, TxOut, Txid, Witness,
         consensus::encode::{deserialize_hex, serialize_hex},
         transaction::Version,
     },
@@ -55,6 +55,7 @@ const PRICING: Pricing = Pricing {
     max_fee_rate: 20,
     units_per_sat: (1, 1),
     max_parent_vsize: 1_000,
+    max_topup_sats: 10_000,
 };
 
 const TARGET: Target = Target {
@@ -380,9 +381,17 @@ fn world_with_times(
 impl World {
     /// Quote and send a sponsored transfer to Bob's first invoice.
     fn sponsored_send(&mut self) -> (Quote, Txid) {
+        self.sponsored_send_topped_up(None)
+    }
+
+    /// Like `sponsored_send`, with a quote for `topup`.
+    fn sponsored_send_topped_up(&mut self, topup: Option<&TopupRequest>) -> (Quote, Txid) {
         let to_bob = blind_recipient(&self.bob_invoice, TO_BOB);
         let vsize = dry_run_vsize(&mut self.sender, &self.asset_id, vec![to_bob.clone()]);
-        let quote = self.sponsor.quote(&self.asset_id, vsize).unwrap();
+        let quote = self
+            .sponsor
+            .quote_topup(&self.asset_id, vsize, topup)
+            .unwrap();
         let txid = self.sender.send(
             &self.asset_id,
             vec![to_bob, sponsor_recipient(&quote).unwrap()],
@@ -461,6 +470,47 @@ fn run_until(w: &mut World, quote: &Quote, done: impl Fn(&TransferState) -> bool
         done(w.sponsor.status(&quote.quote_id).unwrap())
     });
     w.sponsor.status(&quote.quote_id).unwrap().clone()
+}
+
+/// A top-up of 3,000 sats to one of the sender's colored scripts, where rgb-lib finds it, and that
+/// script.
+fn topup_request(p: &mut Party) -> (TopupRequest, ScriptBuf) {
+    let coin = p
+        .wallet
+        .list_unspents(Some(p.online), false, false)
+        .unwrap()
+        .into_iter()
+        .find(|u| u.utxo.colorable && u.utxo.exists)
+        .unwrap()
+        .utxo
+        .outpoint;
+    let out = node()
+        .call("gettxout", json!([coin.txid, coin.vout, true]))
+        .unwrap();
+    let script = ScriptBuf::from_hex(out["scriptPubKey"]["hex"].as_str().unwrap()).unwrap();
+    let address = Address::from_script(&script, Network::Regtest).unwrap();
+    let topup = TopupRequest {
+        sats: 3_000,
+        address: address.to_string(),
+    };
+    (topup, script)
+}
+
+fn get_tx(txid: &Txid) -> Transaction {
+    let hex = node()
+        .call("getrawtransaction", json!([txid.to_string()]))
+        .unwrap();
+    deserialize_hex(hex.as_str().unwrap()).unwrap()
+}
+
+/// Whether the sender has a colored coin of `sats` that it can spend.
+fn has_colored_coin(p: &mut Party, sats: u64) -> bool {
+    p.refresh();
+    let unspents = p.wallet.list_unspents(Some(p.online), false, false);
+    unspents
+        .unwrap()
+        .iter()
+        .any(|u| u.utxo.colorable && u.utxo.exists && u.utxo.btc_amount == sats)
 }
 
 fn in_mempool(txid: &Txid) -> bool {
@@ -826,7 +876,7 @@ fn stuck_quote_does_not_hold_up_others() {
     });
 
     // one coin, enough for the small parent only: it settles while the large one keeps failing
-    let coin = package_sats(PRICING.fee_rate, small_vsize) + 1_000;
+    let coin = package_sats(PRICING.fee_rate, small_vsize, false) + 1_000;
     send_btc(&pool_address, coin as f64 / 100_000_000.0);
     mine(1);
     run_until(&mut w, &fine, |s| {
@@ -1394,6 +1444,134 @@ fn parent_double_spent_after_submitting_frees_its_coin() {
 }
 
 #[test]
+fn child_tops_up_the_sender() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (topup, script) = topup_request(&mut w.sender);
+
+    // refused before any invoice is issued
+    let refused = |t: TopupRequest, w: &mut World| {
+        let quote = w.sponsor.quote_topup(&w.asset_id, 300, Some(&t));
+        matches!(quote, Err(Error::InvalidTopup { .. }))
+    };
+    let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string();
+    for t in [
+        TopupRequest {
+            address: mainnet,
+            ..topup.clone()
+        },
+        TopupRequest {
+            sats: 329,
+            ..topup.clone()
+        },
+        TopupRequest {
+            sats: PRICING.max_topup_sats + 1,
+            ..topup.clone()
+        },
+    ] {
+        assert!(refused(t.clone(), &mut w), "{t:?}");
+    }
+
+    let (quote, txid) = w.sponsored_send_topped_up(Some(&topup));
+    assert_eq!(quote.topup.as_ref().unwrap().sats, 3_000);
+    assert_eq!(
+        quote.fee_amount,
+        PRICING.asset_fee(quote.max_vsize, None) + 43 * PRICING.fee_rate + 3_000
+    );
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let child_txid = child_of(&state);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.topup_txid, Some(child_txid));
+    let paid = TxOut {
+        value: Amount::from_sat(3_000),
+        script_pubkey: script,
+    };
+    assert!(get_tx(&child_txid).output.contains(&paid));
+
+    mine(1);
+    wait_for("everybody settles", || {
+        w.sender.refresh();
+        w.bob.refresh();
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "settled"
+            && w.sender.sender_status(&txid) == TransferStatus::Settled
+    });
+    assert_eq!(
+        w.sponsor.report(&quote.quote_id).unwrap().topup_txid,
+        Some(child_txid)
+    );
+    // the sender's wallet can spend it
+    assert!(has_colored_coin(&mut w.sender, 3_000));
+}
+
+#[test]
+fn topup_is_sent_on_its_own_if_somebody_else_pays() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut stranger = Pool::from_seed(&now().to_le_bytes(), Network::Regtest, TARGET);
+    send_btc(&stranger.address().to_string(), 0.001);
+    mine(1);
+    let (topup, script) = topup_request(&mut w.sender);
+    let (quote, txid) = w.sponsored_send_topped_up(Some(&topup));
+    let mut parent = None;
+    wait_for("parent released", || {
+        w.bob.refresh();
+        w.sponsor.wallet().refresh().unwrap();
+        parent = w.sponsor.wallet().released_parent(&quote.quote_id).unwrap();
+        parent.is_some()
+    });
+    let parent = parent.unwrap();
+    let coin = stranger
+        .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
+        .unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
+    node().submit_package(&parent, &child).unwrap();
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(
+            s,
+            TransferState::Confirmed { .. } | TransferState::Settled { .. }
+        )
+    });
+    assert!(matches!(
+        state,
+        TransferState::Confirmed {
+            child_txid: None,
+            ..
+        } | TransferState::Settled {
+            child_txid: None,
+            ..
+        }
+    ));
+
+    // the next pass sends it
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let topup_txid = w.sponsor.report(&quote.quote_id).unwrap().topup_txid;
+    let topup_txid = topup_txid.expect("top-up sent");
+    assert_ne!(topup_txid, txid);
+    assert!(in_mempool(&topup_txid));
+    let paid = TxOut {
+        value: Amount::from_sat(3_000),
+        script_pubkey: script,
+    };
+    assert!(get_tx(&topup_txid).output.contains(&paid));
+    // and only once
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.topup_txid, Some(topup_txid));
+
+    mine(1);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(node().tx_confirmations(&topup_txid).unwrap().unwrap() > 0);
+    assert!(has_colored_coin(&mut w.sender, 3_000));
+}
+
+#[test]
 fn parent_paid_by_somebody_else_settles() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -1412,7 +1590,7 @@ fn parent_paid_by_somebody_else_settles() {
     let coin = stranger
         .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
         .unwrap();
-    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
     node().submit_package(&parent, &child).unwrap();
 
     assert!(w.sponsor.tick().unwrap().is_empty());
@@ -1460,7 +1638,7 @@ fn parent_confirmed_before_its_release_to_us_settles() {
     let coin = stranger
         .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
         .unwrap();
-    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
     node().submit_package(&parent, &child).unwrap();
     mine(1);
     // until the indexer has the block, our wallet would still ask the proxy
@@ -1645,6 +1823,7 @@ impl Api {
             invoice: Invoice::new(text("invoice")).unwrap(),
             max_vsize: text("max_vsize").parse().unwrap(),
             expires_at: text("expires_at").parse().unwrap(),
+            topup: None,
         }
     }
 
