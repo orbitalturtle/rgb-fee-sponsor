@@ -118,6 +118,7 @@ fn sponsor(dir: &TempDir, asset_id: &str, contract: &str) -> Sponsor {
         max_fee_rate: 20,
         units_per_sat: (1, 1),
         max_parent_vsize: 1_000,
+        max_topup_sats: 10_000,
     };
     let target = Target {
         coins: 4,
@@ -158,6 +159,7 @@ fn quote(asset_id: &str, vsize: u64) -> Quote {
         invoice: Invoice::new(text("invoice")).unwrap(),
         max_vsize: text("max_vsize").parse().unwrap(),
         expires_at: text("expires_at").parse().unwrap(),
+        topup: None,
     }
 }
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    SUBMIT_WINDOW_SECS, Service, Sponsor, api, coin_value,
+    SUBMIT_WINDOW_SECS, Service, Sponsor, Topup, api, coin_value,
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
     pricing::{MIN_PARENT_VSIZE, Pricing},
@@ -23,7 +23,7 @@ use rgb_fee_sponsor::{
 };
 use rgb_lib::{
     AssetSchema, BitcoinNetwork,
-    bitcoin::{Amount, Network},
+    bitcoin::{Amount, Network, ScriptBuf},
     keys::{Keys, WitnessVersion, generate_keys, restore_keys},
     wallet::{DatabaseType, IndexerConfig, OnlineOptions, SinglesigKeys, Wallet, WalletData},
 };
@@ -79,6 +79,8 @@ struct PricingSettings {
     max_fee_rate: u64,
     units_per_sat: (u64, u64),
     max_parent_vsize: u64,
+    #[serde(default)]
+    max_topup_sats: u64,
 }
 
 #[derive(Deserialize)]
@@ -204,8 +206,13 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
     if pricing.max_parent_vsize < MIN_PARENT_VSIZE {
         return Err(format!("max_parent_vsize must be at least {MIN_PARENT_VSIZE}").into());
     }
-    // enough for the largest parent at the highest fee rate, as quoted
-    let needed = coin_value(pricing.max_fee_rate, pricing.max_parent_vsize);
+    // enough for the largest parent and top-up at the highest fee rate, as quoted
+    let largest_topup = Topup {
+        sats: pricing.max_topup_sats,
+        script_pubkey: ScriptBuf::new(),
+    };
+    let topup = (pricing.max_topup_sats > 0).then_some(&largest_topup);
+    let needed = coin_value(pricing.max_fee_rate, pricing.max_parent_vsize, topup);
     if settings.pool.coins == 0 || settings.pool.coin_sats < needed.to_sat() {
         return Err(format!(
             "the pool needs coins of at least {} sats, for max_parent_vsize at max_fee_rate",
@@ -249,6 +256,7 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
             max_fee_rate: pricing.max_fee_rate,
             units_per_sat: pricing.units_per_sat,
             max_parent_vsize: pricing.max_parent_vsize,
+            max_topup_sats: pricing.max_topup_sats,
         },
         settings.quote_ttl_secs,
         SUBMIT_WINDOW_SECS,

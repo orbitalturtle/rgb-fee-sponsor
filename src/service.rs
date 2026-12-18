@@ -18,7 +18,7 @@ use rgb_lib::bitcoin::Network;
 use tokio::{sync::oneshot, time::timeout};
 
 use crate::{
-    Error, Quote, Report, Sponsor,
+    Error, Quote, Report, Sponsor, TopupRequest,
     pricing::{MIN_PARENT_VSIZE, Pricing},
 };
 
@@ -99,6 +99,7 @@ enum Command {
     Quote {
         asset_id: String,
         vsize: u64,
+        topup: Option<TopupRequest>,
         reply: oneshot::Sender<Result<Quote, Error>>,
     },
     Notify,
@@ -208,11 +209,17 @@ impl Service {
         true
     }
 
-    pub async fn quote(&self, asset_id: &str, vsize: u64) -> Result<Quote, QuoteError> {
+    pub async fn quote(
+        &self,
+        asset_id: &str,
+        vsize: u64,
+        topup: Option<TopupRequest>,
+    ) -> Result<Quote, QuoteError> {
         let (reply, answer) = oneshot::channel();
         let command = Command::Quote {
             asset_id: asset_id.to_string(),
             vsize,
+            topup,
             reply,
         };
         self.commands.try_send(command).map_err(|e| match e {
@@ -302,6 +309,7 @@ fn run(
             Ok(Command::Quote {
                 asset_id,
                 vsize,
+                topup,
                 reply,
             }) => {
                 // the wallet may have given up meanwhile. Or we are stopping: dropping the reply
@@ -309,7 +317,7 @@ fn run(
                 if reply.is_closed() || shared.stopping.load(Ordering::SeqCst) {
                     continue;
                 }
-                match quote(&mut sponsor, &asset_id, vsize) {
+                match quote(&mut sponsor, &asset_id, vsize, topup.as_ref()) {
                     // we began stopping meanwhile: nobody has seen the invoice, so it can go
                     Ok(quote) if shared.stopping.load(Ordering::SeqCst) => {
                         if let Err(e) = sponsor.withdraw(&quote) {
@@ -351,19 +359,24 @@ fn run(
     }
 }
 
-fn quote(sponsor: &mut Sponsor, asset_id: &str, vsize: u64) -> Result<Quote, Error> {
+fn quote(
+    sponsor: &mut Sponsor,
+    asset_id: &str,
+    vsize: u64,
+    topup: Option<&TopupRequest>,
+) -> Result<Quote, Error> {
     sponsor.check_request(asset_id, vsize)?;
     // or each request would read the node's whole UTXO set while the pool is empty
     sponsor.check_ready(vsize)?;
-    sponsor.quote(asset_id, vsize)
+    sponsor.quote_topup(asset_id, vsize, topup)
 }
 
 fn publish(sponsor: &Sponsor, config: &Config, accepting_quotes: bool, shared: &Shared) {
     let pricing = sponsor.pricing();
     let assets = sponsor.assets().iter().map(|asset_id| Asset {
         asset_id: asset_id.clone(),
-        min_fee_amount: pricing.asset_fee(MIN_PARENT_VSIZE),
-        max_fee_amount: pricing.asset_fee(pricing.max_vsize()),
+        min_fee_amount: pricing.asset_fee(MIN_PARENT_VSIZE, None),
+        max_fee_amount: pricing.asset_fee(pricing.max_vsize(), None),
     });
     let published = Published {
         accepting_quotes,
@@ -386,6 +399,7 @@ pub(crate) mod tests {
                 max_fee_rate: 50,
                 units_per_sat: (1, 1),
                 max_parent_vsize: 1_000,
+                max_topup_sats: 10_000,
             },
             quote_ttl_secs: 3_600,
             keep_secs: 604_800,
@@ -395,7 +409,7 @@ pub(crate) mod tests {
     /// A service whose sponsor only answers quote requests, with `answer`.
     pub(crate) fn fake(
         reports: HashMap<String, Report>,
-        answer: impl Fn(&str, u64) -> Result<Quote, Error> + Send + 'static,
+        answer: impl Fn(&str, u64, Option<TopupRequest>) -> Result<Quote, Error> + Send + 'static,
     ) -> Service {
         let (service, commands) = Service::new(Published {
             accepting_quotes: true,
@@ -412,10 +426,11 @@ pub(crate) mod tests {
                 if let Command::Quote {
                     asset_id,
                     vsize,
+                    topup,
                     reply,
                 } = command
                 {
-                    let _ = reply.send(answer(&asset_id, vsize));
+                    let _ = reply.send(answer(&asset_id, vsize, topup));
                 }
             }
         });
@@ -431,6 +446,7 @@ pub(crate) mod tests {
             fee_rate: None,
             confirmations: None,
             reason: None,
+            topup_txid: None,
         }
     }
 
@@ -457,10 +473,10 @@ pub(crate) mod tests {
             service.commands.try_send(Command::Notify).unwrap();
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let busy = rt.block_on(service.quote("rgb:usdt", 300));
+        let busy = rt.block_on(service.quote("rgb:usdt", 300, None));
         assert!(matches!(busy, Err(QuoteError::Busy)));
         drop(commands);
-        let stopped = rt.block_on(service.quote("rgb:usdt", 300));
+        let stopped = rt.block_on(service.quote("rgb:usdt", 300, None));
         assert!(matches!(stopped, Err(QuoteError::Unavailable)));
     }
 }
