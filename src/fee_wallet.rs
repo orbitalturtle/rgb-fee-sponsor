@@ -17,8 +17,8 @@ use crate::{Error, validator::Received};
 /// ours, and it accepts payments until then.
 const EXPIRY_MARGIN_SECS: u64 = 300;
 
-/// Confirmations the fee allocation needs before it counts as settled.
-const MIN_CONFIRMATIONS: u8 = 1;
+/// Confirmations the fee allocation needs before it counts as settled, and the transfer with it.
+pub const SETTLE_CONFIRMATIONS: u8 = 1;
 
 pub struct FeeWallet {
     wallet: Wallet,
@@ -75,7 +75,7 @@ impl FeeWallet {
             ReceiveAmountPolicy::AtLeast,
             expiration_timestamp,
             self.transport_endpoints.clone(),
-            MIN_CONFIRMATIONS,
+            SETTLE_CONFIRMATIONS,
             None,
             None,
         )?)

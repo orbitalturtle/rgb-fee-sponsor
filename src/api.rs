@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Error, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report, Service, TopupRequest,
+    fee_wallet::SETTLE_CONFIRMATIONS,
     pow::{self, Proof},
     pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
     service::QuoteError,
@@ -204,6 +205,9 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "status_retention_secs": terms.keep_secs.to_string(),
                 "pow_difficulty": service.pow_difficulty().to_string(),
                 "max_pow_difficulty": terms.max_pow_difficulty.to_string(),
+                "settle_confirmations": SETTLE_CONFIRMATIONS.to_string(),
+                // witness invoices, which the spec allows, aren't supported yet
+                "invoice_type": "blinded",
             }))
         }
         "asset.list" => {
@@ -508,6 +512,8 @@ mod tests {
         assert_eq!(info["status_retention_secs"], "604800");
         assert_eq!(info["pow_difficulty"], "8");
         assert_eq!(info["max_pow_difficulty"], "24");
+        assert_eq!(info["settle_confirmations"], "1");
+        assert_eq!(info["invoice_type"], "blinded");
         assert!(decimal(info["current_time"].as_str().unwrap()).unwrap() > 1_700_000_000);
 
         let asset = json!({
