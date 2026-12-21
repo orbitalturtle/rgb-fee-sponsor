@@ -19,7 +19,8 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, TopupRequest, TransferState, api,
+    Error, Quote, QuoteRequest, SUBMIT_WINDOW_SECS, Service, Sponsor, TopupRequest, TransferState,
+    api,
     child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
@@ -764,6 +765,70 @@ fn asset_can_be_accepted_again_after_a_restart() {
 }
 
 #[test]
+fn cancelled_quote_frees_its_slot() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut quotes = vec![];
+    while let Ok(quote) = w.sponsor.quote(&w.asset_id, 300) {
+        quotes.push(quote);
+    }
+    let id = &quotes[0].quote_id;
+    w.sponsor.cancel(id).unwrap();
+    // again, it does nothing
+    w.sponsor.cancel(id).unwrap();
+    let report = w.sponsor.report(id).unwrap();
+    assert_eq!(report.state, "expired");
+    assert_eq!(report.reason.as_deref(), Some("cancelled"));
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert!(w.sponsor.quote(&w.asset_id, 300).is_err());
+    assert!(matches!(
+        w.sponsor.cancel("unknown"),
+        Err(Error::UnknownQuote(_))
+    ));
+}
+
+#[test]
+fn paid_quote_cannot_be_cancelled() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert!(matches!(
+        w.sponsor.cancel(&quote.quote_id),
+        Err(Error::QuoteInUse(_))
+    ));
+}
+
+#[test]
+fn repeated_client_ref_gets_the_same_quote() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let request = QuoteRequest {
+        asset_id: w.asset_id.clone(),
+        vsize: 300,
+        topup: None,
+        client_ref: Some("0123456789abcdef0123456789abcdef".to_string()),
+    };
+    assert!(w.sponsor.repeated(&request).unwrap().is_none());
+    let quote = w.sponsor.quote_request(&request).unwrap();
+    assert_eq!(
+        w.sponsor.repeated(&request).unwrap().unwrap().quote_id,
+        quote.quote_id
+    );
+    let other = QuoteRequest {
+        vsize: 301,
+        ..request.clone()
+    };
+    assert!(matches!(
+        w.sponsor.repeated(&other),
+        Err(Error::ClientRefMismatch)
+    ));
+    // a cancelled quote isn't given back
+    w.sponsor.cancel(&quote.quote_id).unwrap();
+    assert!(w.sponsor.repeated(&request).unwrap().is_none());
+}
+
+#[test]
 fn withdrawn_quote_frees_its_slot() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -1090,6 +1155,11 @@ fn unpaid_quotes_expire_and_free_their_slots() {
             .iter()
             .all(|q| state(&w, q) == TransferState::Expired)
     );
+    // cancelling one now does nothing, since nothing was paid
+    w.sponsor.cancel(&quotes[0].quote_id).unwrap();
+    let report = w.sponsor.report(&quotes[0].quote_id).unwrap();
+    assert_eq!(report.state, "expired");
+    assert_ne!(report.reason.as_deref(), Some("cancelled"));
     w.sponsor.quote(&w.asset_id, 300).unwrap();
 }
 
@@ -1849,6 +1919,7 @@ impl Api {
             max_vsize: text("max_vsize").parse().unwrap(),
             expires_at: text("expires_at").parse().unwrap(),
             topup: None,
+            client_ref: None,
         }
     }
 

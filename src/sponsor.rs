@@ -52,6 +52,8 @@ pub struct Quote {
     pub expires_at: u64,
     /// sats our child also sends the sender, priced into `fee_amount`
     pub topup: Option<Topup>,
+    /// see [`QuoteRequest::client_ref`]
+    pub client_ref: Option<String>,
 }
 
 /// Sats the Fee Sponsor sends the sender with a transfer, for its later ones: they fund the outputs
@@ -69,6 +71,17 @@ impl Topup {
             script_pubkey: self.script_pubkey.clone(),
         }
     }
+}
+
+/// A wallet's request for a quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteRequest {
+    pub asset_id: String,
+    /// the largest size the signed parent can have
+    pub vsize: u64,
+    pub topup: Option<TopupRequest>,
+    /// the wallet's random reference for the transfer: a repeat with it gets the same quote back
+    pub client_ref: Option<String>,
 }
 
 /// A top-up as a wallet asks for it.
@@ -123,6 +136,8 @@ pub(crate) enum Progress {
     Acked,
     /// we have the parent
     Released,
+    /// the wallet gave the quote back before paying it
+    Cancelled,
 }
 
 impl Progress {
@@ -133,6 +148,7 @@ impl Progress {
             Self::Received => "received",
             Self::Acked => "acked",
             Self::Released => "released",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -142,6 +158,7 @@ impl Progress {
             Self::Quoted | Self::Received => "not paid in time",
             Self::Acked => "another recipient refused, or didn't accept in time",
             Self::Released => "not broadcast in time",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -230,7 +247,7 @@ impl Entry {
             TransferState::Quoted => self.progress.name(),
             // once we have accepted the payment, only the others or the deadline can fail it
             TransferState::Failed => match self.progress {
-                Progress::Quoted | Progress::Received => {
+                Progress::Quoted | Progress::Received | Progress::Cancelled => {
                     report.reason = Some("too low, of another asset or invalid".to_string());
                     "nacked"
                 }
@@ -440,7 +457,45 @@ impl Sponsor {
         parent_vsize: u64,
         topup: Option<&TopupRequest>,
     ) -> Result<Quote, Error> {
+        self.quote_request(&QuoteRequest {
+            asset_id: asset_id.to_string(),
+            vsize: parent_vsize,
+            topup: topup.cloned(),
+            client_ref: None,
+        })
+    }
+
+    /// The quote an earlier request with the same `client_ref` got, while it is valid and not
+    /// cancelled. Fails if that request had other params.
+    pub fn repeated(&self, request: &QuoteRequest) -> Result<Option<Quote>, Error> {
+        let Some(client_ref) = &request.client_ref else {
+            return Ok(None);
+        };
+        let now = now();
+        let Some(entry) = self.quotes.values().find(|e| {
+            e.quote.client_ref.as_ref() == Some(client_ref)
+                && now < e.quote.expires_at
+                && e.progress != Progress::Cancelled
+        }) else {
+            return Ok(None);
+        };
+        let quote = &entry.quote;
+        let topup = request.topup.as_ref().map(|t| self.check_topup(t));
+        let topup = topup.transpose().map_err(|_| Error::ClientRefMismatch)?;
+        if quote.asset_id != request.asset_id
+            || quote.max_vsize != request.vsize
+            || quote.topup != topup
+        {
+            return Err(Error::ClientRefMismatch);
+        }
+        Ok(Some(quote.clone()))
+    }
+
+    /// A new quote for `request`. See [`Sponsor::quote`].
+    pub fn quote_request(&mut self, request: &QuoteRequest) -> Result<Quote, Error> {
+        let (asset_id, parent_vsize) = (request.asset_id.as_str(), request.vsize);
         self.check_request(asset_id, parent_vsize)?;
+        let topup = request.topup.as_ref();
         let topup = topup.map(|t| self.check_topup(t)).transpose()?;
         self.pricing.check_fee_rate()?;
         let coin_value = self.coin_value(parent_vsize, topup.as_ref());
@@ -461,6 +516,7 @@ impl Sponsor {
             max_vsize: parent_vsize,
             expires_at,
             topup,
+            client_ref: request.client_ref.clone(),
         };
         let entry = Entry {
             quote: quote.clone(),
@@ -476,6 +532,35 @@ impl Sponsor {
         };
         self.quotes.insert(quote.quote_id.clone(), entry);
         Ok(quote)
+    }
+
+    /// Give back a quote that won't be paid: fails its invoice, which frees its UTXO slot. Only
+    /// while no payment has arrived. Cancelling again does nothing.
+    pub fn cancel(&mut self, quote_id: &str) -> Result<(), Error> {
+        let entry = self.quotes.get(quote_id);
+        let entry = entry.ok_or_else(|| Error::UnknownQuote(quote_id.to_string()))?;
+        // cancelled already, or ended before it was paid: nothing to undo
+        if entry.progress == Progress::Cancelled
+            || (entry.state != TransferState::Quoted && entry.progress == Progress::Quoted)
+        {
+            return Ok(());
+        }
+        let in_use = || Error::QuoteInUse(quote_id.to_string());
+        if entry.state != TransferState::Quoted || entry.progress != Progress::Quoted {
+            return Err(in_use());
+        }
+        let transfer = self.wallet.transfer(&entry.quote.asset_id, quote_id)?;
+        if let Some(transfer) = transfer {
+            // a payment may have arrived since the last pass
+            if transfer.status != TransferStatus::WaitingCounterparty {
+                return Err(in_use());
+            }
+            self.wallet.withdraw(&transfer)?;
+        }
+        self.update(quote_id, |e| {
+            e.progress = Progress::Cancelled;
+            e.set_state(TransferState::Expired);
+        })
     }
 
     /// Refuse a top-up we would not send.

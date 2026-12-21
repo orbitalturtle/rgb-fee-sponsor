@@ -18,7 +18,7 @@ use rgb_lib::bitcoin::Network;
 use tokio::{sync::oneshot, time::timeout};
 
 use crate::{
-    Error, Quote, Report, Sponsor, TopupRequest,
+    Error, Quote, QuoteRequest, Report, Sponsor,
     pricing::{MIN_PARENT_VSIZE, Pricing},
 };
 
@@ -97,10 +97,12 @@ pub enum QuoteError {
 
 enum Command {
     Quote {
-        asset_id: String,
-        vsize: u64,
-        topup: Option<TopupRequest>,
+        request: QuoteRequest,
         reply: oneshot::Sender<Result<Quote, Error>>,
+    },
+    Cancel {
+        quote_id: String,
+        reply: oneshot::Sender<Result<(), Error>>,
     },
     Notify,
 }
@@ -194,25 +196,29 @@ impl Service {
         true
     }
 
-    pub async fn quote(
-        &self,
-        asset_id: &str,
-        vsize: u64,
-        topup: Option<TopupRequest>,
-    ) -> Result<Quote, QuoteError> {
+    pub async fn quote(&self, request: QuoteRequest) -> Result<Quote, QuoteError> {
         let (reply, answer) = oneshot::channel();
-        let command = Command::Quote {
-            asset_id: asset_id.to_string(),
-            vsize,
-            topup,
-            reply,
-        };
+        self.ask(Command::Quote { request, reply }, answer).await
+    }
+
+    /// Give back a quote that won't be paid, see [`Sponsor::cancel`].
+    pub async fn cancel(&self, quote_id: &str) -> Result<(), QuoteError> {
+        let (reply, answer) = oneshot::channel();
+        let quote_id = quote_id.to_string();
+        self.ask(Command::Cancel { quote_id, reply }, answer).await
+    }
+
+    async fn ask<T>(
+        &self,
+        command: Command,
+        answer: oneshot::Receiver<Result<T, Error>>,
+    ) -> Result<T, QuoteError> {
         self.commands.try_send(command).map_err(|e| match e {
             TrySendError::Full(_) => QuoteError::Busy,
             TrySendError::Disconnected(_) => QuoteError::Unavailable,
         })?;
         match timeout(QUOTE_TIMEOUT, answer).await {
-            Ok(Ok(quoted)) => quoted.map_err(QuoteError::Refused),
+            Ok(Ok(answered)) => answered.map_err(QuoteError::Refused),
             Ok(Err(_)) | Err(_) => Err(QuoteError::Unavailable),
         }
     }
@@ -283,17 +289,20 @@ fn run(
             next_pass = last_pass + config.poll;
         }
         match commands.recv_timeout(next_pass.saturating_duration_since(Instant::now())) {
-            Ok(Command::Quote {
-                asset_id,
-                vsize,
-                topup,
-                reply,
-            }) => {
+            Ok(Command::Quote { request, reply }) => {
                 // the wallet may have given up meanwhile
                 if reply.is_closed() {
                     continue;
                 }
-                match quote(&mut sponsor, &asset_id, vsize, topup.as_ref()) {
+                // a repeat after a lost reply: the wallet may have seen that quote, so it stays
+                match sponsor.repeated(&request) {
+                    Ok(None) => {}
+                    repeated => {
+                        let _ = reply.send(repeated.map(|q| q.expect("repeated")));
+                        continue;
+                    }
+                }
+                match quote(&mut sponsor, &request) {
                     Ok(quote) => {
                         last_trouble = None;
                         let id = quote.quote_id.clone();
@@ -321,6 +330,16 @@ fn run(
                     }
                 }
             }
+            Ok(Command::Cancel { quote_id, reply }) => {
+                let cancelled = sponsor.cancel(&quote_id);
+                if cancelled.is_ok()
+                    && let Some(report) = sponsor.report(&quote_id)
+                {
+                    let mut published = shared.published.write().expect("lock");
+                    published.reports.insert(quote_id, report);
+                }
+                let _ = reply.send(cancelled);
+            }
             Ok(Command::Notify) => next_pass = next_pass.min(last_pass + MIN_PAUSE),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return sponsor,
@@ -328,16 +347,11 @@ fn run(
     }
 }
 
-fn quote(
-    sponsor: &mut Sponsor,
-    asset_id: &str,
-    vsize: u64,
-    topup: Option<&TopupRequest>,
-) -> Result<Quote, Error> {
-    sponsor.check_request(asset_id, vsize)?;
+fn quote(sponsor: &mut Sponsor, request: &QuoteRequest) -> Result<Quote, Error> {
+    sponsor.check_request(&request.asset_id, request.vsize)?;
     // or each request would read the node's whole UTXO set while the pool is empty
-    sponsor.check_ready(vsize)?;
-    sponsor.quote_topup(asset_id, vsize, topup)
+    sponsor.check_ready(request.vsize)?;
+    sponsor.quote_request(request)
 }
 
 fn publish(sponsor: &Sponsor, config: &Config, accepting_quotes: bool, shared: &Shared) {
@@ -378,7 +392,7 @@ pub(crate) mod tests {
     /// A service whose sponsor only answers quote requests, with `answer`.
     pub(crate) fn fake(
         reports: HashMap<String, Report>,
-        answer: impl Fn(&str, u64, Option<TopupRequest>) -> Result<Quote, Error> + Send + 'static,
+        answer: impl Fn(&QuoteRequest) -> Result<Quote, Error> + Send + 'static,
     ) -> Service {
         let (service, commands) = Service::new(Published {
             accepting_quotes: true,
@@ -388,18 +402,23 @@ pub(crate) mod tests {
                 min_fee_amount: 450,
                 max_fee_amount: 2_320,
             }],
-            reports,
+            reports: reports.clone(),
         });
         thread::spawn(move || {
             for command in commands {
-                if let Command::Quote {
-                    asset_id,
-                    vsize,
-                    topup,
-                    reply,
-                } = command
-                {
-                    let _ = reply.send(answer(&asset_id, vsize, topup));
+                match command {
+                    Command::Quote { request, reply } => {
+                        let _ = reply.send(answer(&request));
+                    }
+                    // a quote that the fake knows has a payment
+                    Command::Cancel { quote_id, reply } => {
+                        let known = reports.contains_key(&quote_id);
+                        let _ = reply.send(Err(match known {
+                            true => Error::QuoteInUse(quote_id),
+                            false => Error::UnknownQuote(quote_id),
+                        }));
+                    }
+                    Command::Notify => {}
                 }
             }
         });
@@ -416,6 +435,15 @@ pub(crate) mod tests {
             confirmations: None,
             reason: None,
             topup_txid: None,
+        }
+    }
+
+    fn request() -> QuoteRequest {
+        QuoteRequest {
+            asset_id: "rgb:usdt".to_string(),
+            vsize: 300,
+            topup: None,
+            client_ref: None,
         }
     }
 
@@ -442,10 +470,10 @@ pub(crate) mod tests {
             service.commands.try_send(Command::Notify).unwrap();
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let busy = rt.block_on(service.quote("rgb:usdt", 300, None));
+        let busy = rt.block_on(service.quote(request()));
         assert!(matches!(busy, Err(QuoteError::Busy)));
         drop(commands);
-        let stopped = rt.block_on(service.quote("rgb:usdt", 300, None));
+        let stopped = rt.block_on(service.quote(request()));
         assert!(matches!(stopped, Err(QuoteError::Unavailable)));
     }
 }

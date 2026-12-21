@@ -13,7 +13,7 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, MIN_RETENTION_GRACE_SECS, Quote, Report, Service, TopupRequest,
+    Error, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report, Service, TopupRequest,
     pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
     service::QuoteError,
 };
@@ -174,6 +174,21 @@ fn topup(params: &Map<String, Value>) -> Result<Option<TopupRequest>, Failure> {
     }
 }
 
+/// The optional `client_ref`: 32 to 64 characters of `[0-9a-zA-Z_-]`.
+fn client_ref(params: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    let Some(value) = params.get("client_ref").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let valid = |r: &&str| {
+        (32..=64).contains(&r.len())
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let client_ref = value.as_str().filter(valid);
+    let client_ref = client_ref.ok_or_else(|| invalid(&["client_ref"]))?;
+    Ok(Some(client_ref.to_string()))
+}
+
 /// A decimal string. `parse` alone would also take a plus sign.
 fn decimal(text: &str) -> Option<u64> {
     let digits = text.bytes().all(|b| b.is_ascii_digit());
@@ -228,9 +243,25 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
             let vsize = decimal(vsize)
                 .filter(|v| *v >= MIN_PARENT_VSIZE)
                 .ok_or_else(|| invalid(&["vsize"]))?;
-            let topup = topup(&call.params)?;
-            let quote = service.quote(asset_id, vsize, topup).await;
+            let request = QuoteRequest {
+                asset_id: asset_id.to_string(),
+                vsize,
+                topup: topup(&call.params)?,
+                client_ref: client_ref(&call.params)?,
+            };
+            let quote = service.quote(request).await;
             quote.map(|q| quote_json(&q)).map_err(quote_failure)
+        }
+        "quote.cancel" => {
+            let [quote_id] = strings(&call.params, ["quote_id"])?;
+            match service.cancel(quote_id).await {
+                Ok(()) => Ok(Value::Bool(true)),
+                Err(QuoteError::Refused(Error::UnknownQuote(_))) => Err(quote_not_found()),
+                Err(QuoteError::Refused(Error::QuoteInUse(_))) => {
+                    Err(Failure::new(-1104, "Quote in use"))
+                }
+                Err(e) => Err(quote_failure(e)),
+            }
         }
         "transfer.status" => {
             let [quote_id] = strings(&call.params, ["quote_id"])?;
@@ -274,6 +305,7 @@ fn quote_failure(error: QuoteError) -> Failure {
             json!({"max_vsize": max.to_string()}),
         ),
         QuoteError::Refused(Error::InvalidTopup { field, .. }) => invalid(&[field]),
+        QuoteError::Refused(Error::ClientRefMismatch) => invalid(&["client_ref"]),
         QuoteError::Busy => Failure::with(
             -1103,
             "Too many requests",
@@ -338,16 +370,26 @@ mod tests {
             topup_txid: None,
         };
         let reports = HashMap::from([("known".to_string(), submitted)]);
-        fake(reports, |asset_id, vsize, topup| match (asset_id, vsize) {
-            _ if topup.is_some_and(|t| t.sats > 10_000) => Err(Error::InvalidTopup {
-                field: "topup_sats",
-                reason: "too many".to_string(),
-            }),
-            ("rgb:usdt", 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
-            ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
-            _ => Err(Error::AssetNotAccepted(asset_id.to_string())),
+        fake(reports, |request| {
+            match (request.asset_id.as_str(), request.vsize) {
+                _ if request.client_ref.as_deref() == Some(USED_REF) => {
+                    Err(Error::ClientRefMismatch)
+                }
+                _ if request.topup.as_ref().is_some_and(|t| t.sats > 10_000) => {
+                    Err(Error::InvalidTopup {
+                        field: "topup_sats",
+                        reason: "too many".to_string(),
+                    })
+                }
+                ("rgb:usdt", vsize @ 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
+                ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
+                (asset_id, _) => Err(Error::AssetNotAccepted(asset_id.to_string())),
+            }
         })
     }
+
+    /// A `client_ref` the fake has seen with other params.
+    const USED_REF: &str = "used-used-used-used-used-used-used";
 
     fn ask(body: &str) -> Value {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -519,6 +561,36 @@ mod tests {
             topped_up(json!({"topup_sats": "3000", "topup_address": "bcrt1p..."})),
             (-1100, Value::Null)
         );
+
+        let short = "a".repeat(31);
+        let long = "a".repeat(65);
+        for client_ref in [
+            json!(1),
+            json!(short),
+            json!(long),
+            json!("a".repeat(31) + "!"),
+        ] {
+            assert_eq!(
+                topped_up(json!({"client_ref": client_ref})),
+                (-1200, fields(&["client_ref"])),
+                "{client_ref}"
+            );
+        }
+        // a valid one goes on to the sponsor, which knows this one with other params
+        let fine = "0123456789abcdefABCDEF_-01234567";
+        assert_eq!(topped_up(json!({"client_ref": fine})), (-1100, Value::Null));
+        assert_eq!(
+            topped_up(json!({"client_ref": USED_REF})),
+            (-1200, fields(&["client_ref"]))
+        );
+    }
+
+    #[test]
+    fn quotes_are_cancelled_only_before_a_payment() {
+        let cancel = |params| error(&call("quote.cancel", params));
+        assert_eq!(cancel(json!({})).0, -1300);
+        assert_eq!(cancel(json!({"quote_id": "other"})).0, -1400);
+        assert_eq!(cancel(json!({"quote_id": "known"})).0, -1104);
     }
 
     #[test]

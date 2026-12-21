@@ -160,6 +160,7 @@ fn quote(asset_id: &str, vsize: u64) -> Quote {
         max_vsize: text("max_vsize").parse().unwrap(),
         expires_at: text("expires_at").parse().unwrap(),
         topup: None,
+        client_ref: None,
     }
 }
 
