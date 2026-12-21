@@ -13,7 +13,8 @@ user = "user"
 password = "default_password"
 
 [pricing]
-# sat/vB: what quotes are priced at, and the most a package may pay
+# sat/vB: what quotes are priced at, and no new quotes above max_fee_rate (a package
+# already paid for is still raised, as far as its coin goes)
 fee_rate = 2
 max_fee_rate = 20
 # asset units per sat, as a fraction

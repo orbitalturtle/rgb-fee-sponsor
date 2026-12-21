@@ -364,7 +364,8 @@ impl Sponsor {
     /// Split a large coin of the pool if it runs out of coins, to be called now and then: it reads
     /// the node's whole UTXO set.
     pub fn refill_pool(&mut self) -> Result<Option<Txid>, Error> {
-        let fee_rate = self.pricing.paid_fee_rate();
+        // no quote waits for it, so it can wait for fees to drop
+        let fee_rate = self.pricing.fee_rate.min(self.pricing.max_fee_rate);
         self.pool.refill(&self.bitcoind_rpc, fee_rate)
     }
 
@@ -584,7 +585,7 @@ impl Sponsor {
                 return Ok(());
             }
         }
-        let fee_rate = self.pricing.paid_fee_rate();
+        let fee_rate = self.pricing.fee_rate;
         let fee = Amount::from_sat(fee_rate.saturating_mul(TOPUP_TX_VSIZE));
         let min = topup.value + fee + Amount::from_sat(MIN_CHANGE_SATS);
         let coin = self.pool.take(&self.bitcoind_rpc, min, min)?;
@@ -787,7 +788,7 @@ impl Sponsor {
             })
         };
         let max_fee_rate = package.max_fee_rate(entry.quote.topup.as_ref());
-        let fee_rate = self.pricing.paid_fee_rate().min(max_fee_rate);
+        let fee_rate = self.pricing.fee_rate.min(max_fee_rate);
         // once our wallet has given up on the transfer, we would pay more for nothing
         if fee_rate > last.fee_rate && !self.has_failed(id)? {
             return self.submit_child(id, fee_rate).map(submitted);
@@ -815,15 +816,19 @@ impl Sponsor {
     /// What a coin must be worth to pay for a parent of `parent_vsize` and `topup`, and leave some
     /// change.
     fn coin_value(&self, parent_vsize: u64, topup: Option<&Topup>) -> Amount {
-        coin_value(self.pricing.paid_fee_rate(), parent_vsize, topup)
+        coin_value(self.pricing.fee_rate, parent_vsize, topup)
     }
 
     fn fund_and_submit(&mut self, id: &str, parent: &Transaction) -> Result<TransferState, Error> {
         let vsize = parent.vsize() as u64;
         let topup = self.quotes[id].quote.topup.clone();
-        // with room to raise the fee, if possible
-        let wanted = coin_value(self.pricing.max_fee_rate, vsize, topup.as_ref());
-        let min = self.coin_value(vsize, topup.as_ref());
+        // with room to raise the fee, if possible. Above our quoting limit, a coin that can pay the
+        // limit will do: the first child pays what it can
+        let pricing = self.pricing;
+        let wanted = pricing.max_fee_rate.max(pricing.fee_rate);
+        let wanted = coin_value(wanted, vsize, topup.as_ref());
+        let min = pricing.fee_rate.min(pricing.max_fee_rate);
+        let min = coin_value(min, vsize, topup.as_ref());
         let coin = self.pool.take(&self.bitcoind_rpc, min, wanted)?;
         let package = Package {
             parent: parent.clone(),
@@ -834,8 +839,10 @@ impl Sponsor {
             self.pool.release(&coin);
             return Err(e);
         }
+        let package = self.quotes[id].package.as_ref().expect("funded");
+        let fee_rate = pricing.fee_rate.min(package.max_fee_rate(topup.as_ref()));
         // on an error, the next pass finds out whether the node took the package
-        match self.submit_child(id, self.pricing.paid_fee_rate()) {
+        match self.submit_child(id, fee_rate) {
             Ok(child_txid) => Ok(TransferState::Submitted {
                 parent_txid: parent.compute_txid(),
                 child_txid,

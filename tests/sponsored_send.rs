@@ -1307,15 +1307,21 @@ fn fee_is_raised_when_the_market_rises() {
     };
     assert!((2.0..2.2).contains(&fee_rate_of(&child)));
 
-    // the last is above our limit of 20 sat/vB: it pays the limit, and there are no new quotes
-    for (market, paid) in [(10, 10.0), (100, 20.0)] {
-        w.sponsor.set_fee_rate(market);
-        assert!(w.sponsor.tick().unwrap().is_empty());
-        let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
-        assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
-        assert!((paid..paid * 1.1).contains(&fee_rate_of(&raised)));
-        child = raised;
-    }
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
+    assert!((10.0..11.0).contains(&fee_rate_of(&raised)));
+    child = raised;
+
+    // above our quoting limit of 20 sat/vB: a paid quote still pays the market rate, which this
+    // coin can afford, but there are no new quotes
+    w.sponsor.set_fee_rate(100);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
+    assert!((100.0..110.0).contains(&fee_rate_of(&raised)));
+    child = raised;
     assert!(matches!(
         w.sponsor.quote(&w.asset_id, 300),
         Err(Error::FeeRateTooHigh { .. })
@@ -1677,6 +1683,25 @@ fn fee_is_raised_as_far_as_the_coin_goes() {
     // and it stays there
     assert!(w.sponsor.tick().unwrap().is_empty());
     assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), raised);
+}
+
+#[test]
+fn quote_paid_above_the_limit_is_still_submitted() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    // enough for our limit of 20 sat/vB, not for the market's 100
+    send_btc(&w.sponsor.pool().address().to_string(), 0.0002);
+    mine(1);
+    let (quote, _) = w.sponsored_send();
+    w.sponsor.set_fee_rate(100);
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert!(
+        matches!(state, TransferState::Submitted { .. }),
+        "{state:?}"
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    let paid = report.fee_rate.unwrap();
+    assert!((20..100).contains(&paid), "{paid}");
 }
 
 #[test]
