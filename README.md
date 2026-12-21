@@ -113,7 +113,8 @@ The program looks after the coins:
 To choose the settings in `[pool]`:
 - `coin_sats` must fund the largest TX (`max_parent_vsize`) at `max_fee_rate`, plus the largest
   top-up (`max_topup_sats`). The program refuses less, and says how much is needed. Larger coins
-  leave change that can fund more transfers, but more BTC sits idle.
+  leave change that can fund more transfers, but more BTC sits idle. They also let the fee of a
+  paid package rise further with the market, since a fee is raised as far as its coin goes.
 - More coins serve more transfers at the same time, and take more BTC: about `coins` × `coin_sats`,
   plus some to split from later.
 

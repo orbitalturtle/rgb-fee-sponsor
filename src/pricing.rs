@@ -27,8 +27,8 @@ pub const MIN_PARENT_VSIZE: u64 = 65;
 pub struct Pricing {
     /// the market's fee rate in sat/vB
     pub fee_rate: u64,
-    /// the most we pay in sat/vB, for a package quoted when the market was lower. Limits what a fee
-    /// spike can cost us. No new quotes above it
+    /// no new quotes while the market is above this, in sat/vB. Coins are sized to raise the fee
+    /// this far, but a package already paid for is raised as far as its coin goes
     pub max_fee_rate: u64,
     /// asset units per sat, as a fraction
     pub units_per_sat: (u64, u64),
@@ -62,11 +62,6 @@ impl Pricing {
             });
         }
         Ok(())
-    }
-
-    /// The fee rate a package pays now, in sat/vB.
-    pub fn paid_fee_rate(&self) -> u64 {
-        self.fee_rate.min(self.max_fee_rate)
     }
 
     /// The fee in the asset for a parent of `parent_vsize` and a top-up of `topup_sats`, rounded
@@ -154,6 +149,5 @@ mod tests {
             p.check_fee_rate(),
             Err(Error::FeeRateTooHigh { .. })
         ));
-        assert_eq!(p.paid_fee_rate(), 50);
     }
 }
