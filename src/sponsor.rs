@@ -423,6 +423,11 @@ impl Sponsor {
         });
     }
 
+    /// See [`FeeWallet::free_slots`].
+    pub fn free_slots(&mut self) -> Result<(u64, u64), Error> {
+        self.wallet.free_slots()
+    }
+
     pub fn pricing(&self) -> &Pricing {
         &self.pricing
     }
@@ -977,7 +982,7 @@ fn coin_value(fee_rate: u64, parent_vsize: u64, topup: Option<&Topup>) -> Amount
     Amount::from_sat(fee.saturating_add(topup).saturating_add(MIN_CHANGE_SATS))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")

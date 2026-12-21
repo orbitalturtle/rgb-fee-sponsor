@@ -6,6 +6,9 @@ data_dir = "data"
 listen = "127.0.0.1:3200"
 indexer = "tcp://127.0.0.1:60001"
 proxy = "rpc://127.0.0.1:3100/json-rpc"
+# The proof of work quote.create needs once the UTXO slots run out, in leading zero bits. None
+# while half are free. At most 24, about a second on a phone.
+max_pow_difficulty = 20
 
 [bitcoind]
 url = "http://127.0.0.1:28443"

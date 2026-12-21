@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Error, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report, Service, TopupRequest,
+    pow::{self, Proof},
     pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
     service::QuoteError,
 };
@@ -174,19 +175,12 @@ fn topup(params: &Map<String, Value>) -> Result<Option<TopupRequest>, Failure> {
     }
 }
 
-/// The optional `client_ref`: 32 to 64 characters of `[0-9a-zA-Z_-]`.
-fn client_ref(params: &Map<String, Value>) -> Result<Option<String>, Failure> {
-    let Some(value) = params.get("client_ref").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let valid = |r: &&str| {
-        (32..=64).contains(&r.len())
-            && r.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
-    let client_ref = value.as_str().filter(valid);
-    let client_ref = client_ref.ok_or_else(|| invalid(&["client_ref"]))?;
-    Ok(Some(client_ref.to_string()))
+/// Whether `client_ref` is 32 to 64 characters of `[0-9a-zA-Z_-]`.
+fn is_valid_client_ref(client_ref: &str) -> bool {
+    (32..=64).contains(&client_ref.len())
+        && client_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// A decimal string. `parse` alone would also take a plus sign.
@@ -208,6 +202,8 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "quote_ttl_secs": terms.quote_ttl_secs.to_string(),
                 "min_retention_grace_secs": MIN_RETENTION_GRACE_SECS.to_string(),
                 "status_retention_secs": terms.keep_secs.to_string(),
+                "pow_difficulty": service.pow_difficulty().to_string(),
+                "max_pow_difficulty": terms.max_pow_difficulty.to_string(),
             }))
         }
         "asset.list" => {
@@ -239,17 +235,35 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
             }))
         }
         "quote.create" => {
-            let [asset_id, vsize] = strings(&call.params, ["asset_id", "vsize"])?;
+            let names = [
+                "asset_id",
+                "vsize",
+                "client_ref",
+                "pow_timestamp",
+                "pow_nonce",
+            ];
+            let [asset_id, vsize, client_ref, timestamp, nonce] = strings(&call.params, names)?;
             let vsize = decimal(vsize)
                 .filter(|v| *v >= MIN_PARENT_VSIZE)
                 .ok_or_else(|| invalid(&["vsize"]))?;
+            if !is_valid_client_ref(client_ref) {
+                return Err(invalid(&["client_ref"]));
+            }
+            let timestamp = decimal(timestamp).ok_or_else(|| invalid(&["pow_timestamp"]))?;
+            if !pow::is_valid_nonce(nonce) {
+                return Err(invalid(&["pow_nonce"]));
+            }
             let request = QuoteRequest {
                 asset_id: asset_id.to_string(),
                 vsize,
                 topup: topup(&call.params)?,
-                client_ref: client_ref(&call.params)?,
+                client_ref: Some(client_ref.to_string()),
             };
-            let quote = service.quote(request).await;
+            let proof = Proof {
+                timestamp,
+                nonce: nonce.to_string(),
+            };
+            let quote = service.quote(request, proof).await;
             quote.map(|q| quote_json(&q)).map_err(quote_failure)
         }
         "quote.cancel" => {
@@ -306,6 +320,11 @@ fn quote_failure(error: QuoteError) -> Failure {
         ),
         QuoteError::Refused(Error::InvalidTopup { field, .. }) => invalid(&[field]),
         QuoteError::Refused(Error::ClientRefMismatch) => invalid(&["client_ref"]),
+        QuoteError::Refused(Error::InvalidPow { difficulty }) => Failure::with(
+            -1105,
+            "Invalid proof of work",
+            json!({"pow_difficulty": difficulty.to_string()}),
+        ),
         QuoteError::Busy => Failure::with(
             -1103,
             "Too many requests",
@@ -347,7 +366,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::service::tests::fake;
+    use crate::service::tests::{FAKE_POW_DIFFICULTY, fake};
 
     /// The sponsor refuses any asset but one, and is out of funds for that one.
     fn service() -> Service {
@@ -398,6 +417,24 @@ mod tests {
 
     fn call(method: &str, params: Value) -> Value {
         ask(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string())
+    }
+
+    /// `params` with a `client_ref` and a proof of work for the fake, where not given.
+    fn proved(mut params: Value) -> Value {
+        let map = params.as_object_mut().unwrap();
+        let client_ref = map
+            .entry("client_ref")
+            .or_insert(json!("5f0c2e9a41d87b36c0e4a9f1d2b7c683"));
+        let client_ref = client_ref.as_str().unwrap_or_default().to_string();
+        if !map.contains_key("pow_nonce") {
+            let timestamp = map.get("pow_timestamp").and_then(Value::as_str);
+            let timestamp = timestamp.and_then(|t| t.parse().ok()).unwrap_or_else(now);
+            let proof = Proof::solve(&client_ref, timestamp, FAKE_POW_DIFFICULTY);
+            map.entry("pow_timestamp")
+                .or_insert(json!(proof.timestamp.to_string()));
+            map.insert("pow_nonce".to_string(), json!(proof.nonce));
+        }
+        params
     }
 
     fn error(reply: &Value) -> (i64, Value) {
@@ -469,6 +506,8 @@ mod tests {
         assert_eq!(info["quote_ttl_secs"], "3600");
         assert_eq!(info["min_retention_grace_secs"], "86400");
         assert_eq!(info["status_retention_secs"], "604800");
+        assert_eq!(info["pow_difficulty"], "8");
+        assert_eq!(info["max_pow_difficulty"], "24");
         assert!(decimal(info["current_time"].as_str().unwrap()).unwrap() > 1_700_000_000);
 
         let asset = json!({
@@ -493,7 +532,7 @@ mod tests {
 
     #[test]
     fn quote_requests_are_checked() {
-        let quote = |params| error(&call("quote.create", params));
+        let quote = |params| error(&call("quote.create", proved(params)));
         let fields = |names: &[&str]| json!({"fields": names});
         assert_eq!(quote(json!({})), (-1300, fields(&["asset_id", "vsize"])));
         assert_eq!(
@@ -583,6 +622,54 @@ mod tests {
             topped_up(json!({"client_ref": USED_REF})),
             (-1200, fields(&["client_ref"]))
         );
+    }
+
+    #[test]
+    fn quotes_need_a_proof_of_work() {
+        let quote = |params| error(&call("quote.create", params));
+        let fields = |names: &[&str]| json!({"fields": names});
+        let request = json!({"asset_id": "rgb:usdt", "vsize": "300"});
+        assert_eq!(
+            quote(request.clone()),
+            (-1300, fields(&["client_ref", "pow_timestamp", "pow_nonce"]))
+        );
+        let with = |extra: Value| {
+            let mut params = proved(request.clone());
+            let extra = extra.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(extra);
+            quote(params)
+        };
+        for nonce in ["", "é", "\n"] {
+            assert_eq!(
+                with(json!({"pow_nonce": nonce})),
+                (-1200, fields(&["pow_nonce"]))
+            );
+        }
+        assert_eq!(
+            with(json!({"pow_nonce": "a".repeat(65)})),
+            (-1200, fields(&["pow_nonce"]))
+        );
+        assert_eq!(
+            with(json!({"pow_timestamp": "soon"})),
+            (-1200, fields(&["pow_timestamp"]))
+        );
+        let refused = (-1105, json!({"pow_difficulty": "8"}));
+        // 0007eeb3...: 13 zero bits, but long ago
+        let old = json!({"pow_timestamp": "1791367210", "pow_nonce": "631"});
+        assert_eq!(with(old), refused);
+        // too few zero bits now
+        let client_ref = "5f0c2e9a41d87b36c0e4a9f1d2b7c683";
+        let weak = (0..)
+            .map(|n| Proof {
+                timestamp: now(),
+                nonce: n.to_string(),
+            })
+            .find(|p| p.zero_bits(client_ref) < FAKE_POW_DIFFICULTY)
+            .unwrap();
+        let weak = json!({"pow_timestamp": weak.timestamp.to_string(), "pow_nonce": weak.nonce});
+        assert_eq!(with(weak), refused);
+        // a good one goes on to the sponsor
+        assert_eq!(with(json!({})), (-1100, Value::Null));
     }
 
     #[test]

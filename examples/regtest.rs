@@ -13,6 +13,7 @@ use rgb_fee_sponsor::{
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
+    pow::Proof,
     pricing::Pricing,
     rpc::BitcoindRpc,
     service::Config,
@@ -148,9 +149,26 @@ fn call(method: &str, params: Value) -> Value {
     reply["result"].clone()
 }
 
+/// `params` with a `client_ref` and a proof of work at the current difficulty. A wallet picks a
+/// random `client_ref` for each transfer, and keeps it to repeat a request whose reply is lost.
+fn proved(mut params: Value, client_ref: &str) -> Value {
+    let info = call("server.info", json!({}));
+    let difficulty = info["pow_difficulty"].as_str().unwrap().parse().unwrap();
+    let proof = Proof::solve(client_ref, now(), difficulty);
+    let map = params.as_object_mut().unwrap();
+    map.insert("client_ref".to_string(), json!(client_ref));
+    map.insert(
+        "pow_timestamp".to_string(),
+        json!(proof.timestamp.to_string()),
+    );
+    map.insert("pow_nonce".to_string(), json!(proof.nonce));
+    params
+}
+
 fn quote(asset_id: &str, vsize: u64) -> Quote {
     let params = json!({"asset_id": asset_id, "vsize": vsize.to_string()});
-    let result = call("quote.create", params);
+    let client_ref = format!("{:032x}", now());
+    let result = call("quote.create", proved(params, &client_ref));
     let text = |name: &str| result[name].as_str().unwrap().to_string();
     Quote {
         quote_id: text("quote_id"),
@@ -267,7 +285,8 @@ fn main() {
     example("server.info", json!({}));
     example("asset.list", json!({}));
     let params = json!({"asset_id": asset_id, "vsize": "240"});
-    example("quote.create", params);
+    let client_ref = format!("{:032x}", now() + 1);
+    example("quote.create", proved(params, &client_ref));
     example("transfer.status", json!({"quote_id": quote.quote_id}));
     loop {
         std::thread::park();

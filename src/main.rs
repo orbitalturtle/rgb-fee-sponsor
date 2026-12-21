@@ -62,6 +62,9 @@ struct Settings {
     quote_ttl_secs: u64,
     #[serde(default = "default_poll_secs")]
     poll_secs: u64,
+    /// the proof of work quotes need once the UTXO slots run out, in leading zero bits
+    #[serde(default = "default_max_pow_difficulty")]
+    max_pow_difficulty: u32,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +117,10 @@ fn default_poll_secs() -> u64 {
     10
 }
 
+fn default_max_pow_difficulty() -> u32 {
+    Config::default().max_pow_difficulty
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -142,6 +149,7 @@ fn run(path: &Path) -> Result<()> {
         .map_err(|e| format!("can't serve at {}: {e}", settings.listen))?;
     let config = Config {
         poll: Duration::from_secs(settings.poll_secs),
+        max_pow_difficulty: settings.max_pow_difficulty,
         ..Default::default()
     };
     let (service, thread) = Service::start(sponsor(&settings)?, config);

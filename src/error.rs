@@ -21,6 +21,8 @@ pub enum Error {
     QuoteMismatch(&'static str),
     #[error("invalid top-up {field}: {reason}")]
     InvalidTopup { field: &'static str, reason: String },
+    #[error("proof of work below difficulty {difficulty}, or out of time")]
+    InvalidPow { difficulty: u32 },
     #[error("client_ref already used for another request")]
     ClientRefMismatch,
     #[error("quote {0} has a payment, so it can't be cancelled")]
