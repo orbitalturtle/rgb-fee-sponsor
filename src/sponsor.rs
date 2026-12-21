@@ -2,7 +2,7 @@
 //! follow it until the transfer settles.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -429,6 +429,11 @@ impl Sponsor {
         });
     }
 
+    /// See [`FeeWallet::free_slots`].
+    pub fn free_slots(&mut self) -> Result<(u64, u64), Error> {
+        self.wallet.free_slots()
+    }
+
     pub fn pricing(&self) -> &Pricing {
         &self.pricing
     }
@@ -495,6 +500,16 @@ impl Sponsor {
             return Err(Error::ClientRefMismatch);
         }
         Ok(Some(quote.clone()))
+    }
+
+    /// The client_refs of the quotes that [`Sponsor::repeated`] may give again.
+    pub fn client_refs(&self) -> HashSet<String> {
+        let now = now();
+        let live = self
+            .quotes
+            .values()
+            .filter(|e| now < e.quote.expires_at && e.progress != Progress::Cancelled);
+        live.filter_map(|e| e.quote.client_ref.clone()).collect()
     }
 
     /// A new quote for `request`. See [`Sponsor::quote`].
@@ -993,7 +1008,7 @@ pub fn coin_value(fee_rate: u64, parent_vsize: u64, topup: Option<&Topup>) -> Am
     Amount::from_sat(fee.saturating_add(topup).saturating_add(MIN_CHANGE_SATS))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")

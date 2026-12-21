@@ -14,6 +14,9 @@ rgb_utxos = 5
 # Seconds between passes over the open transfers, which check payments and submit and follow
 # packages. A posted payment starts the next pass early
 poll_secs = 10
+# The proof of work quote.create needs once the UTXO slots run out, in leading zero bits. None
+# while half are free. At most 24, about a second on a phone.
+max_pow_difficulty = 20
 
 [bitcoind]
 url = "http://127.0.0.1:28443"

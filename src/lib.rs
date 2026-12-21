@@ -12,6 +12,7 @@ pub mod client;
 pub mod error;
 pub mod fee_wallet;
 pub mod pool;
+pub mod pow;
 pub mod pricing;
 pub mod rpc;
 pub mod service;

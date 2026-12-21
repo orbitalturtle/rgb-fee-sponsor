@@ -4,7 +4,7 @@
 //! everything but a new quote is answered from what the last pass published.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -19,7 +19,9 @@ use tokio::{sync::oneshot, time::timeout};
 
 use crate::{
     Error, Quote, QuoteRequest, Report, Sponsor,
+    pow::{self, Proof},
     pricing::{MIN_PARENT_VSIZE, Pricing},
+    sponsor::now,
 };
 
 /// Requests that can wait for the sponsor.
@@ -43,6 +45,9 @@ pub struct Config {
     pub refill: Duration,
     /// how long finished transfers can still be looked up, in seconds
     pub keep_secs: u64,
+    /// the proof of work quotes need once the UTXO slots run out, in leading zero bits. 0 needs
+    /// none
+    pub max_pow_difficulty: u32,
 }
 
 impl Default for Config {
@@ -51,6 +56,7 @@ impl Default for Config {
             poll: Duration::from_secs(10),
             refill: Duration::from_secs(600),
             keep_secs: 7 * 24 * 3600,
+            max_pow_difficulty: 20,
         }
     }
 }
@@ -72,6 +78,8 @@ pub struct Terms {
     pub quote_ttl_secs: u64,
     /// see [`Config::keep_secs`]
     pub keep_secs: u64,
+    /// see [`Config::max_pow_difficulty`]
+    pub max_pow_difficulty: u32,
 }
 
 impl Terms {
@@ -81,6 +89,7 @@ impl Terms {
             pricing: *sponsor.pricing(),
             quote_ttl_secs: sponsor.quote_ttl_secs(),
             keep_secs: config.keep_secs,
+            max_pow_difficulty: config.max_pow_difficulty,
         }
     }
 }
@@ -98,6 +107,8 @@ pub enum QuoteError {
 enum Command {
     Quote {
         request: QuoteRequest,
+        /// checked unless the request is a repeat
+        proof: Proof,
         reply: oneshot::Sender<Result<Quote, Error>>,
     },
     Cancel {
@@ -111,19 +122,25 @@ enum Command {
 /// What the sponsor last published.
 struct Published {
     accepting_quotes: bool,
+    /// see [`pow::difficulty`]
+    pow_difficulty: u32,
     terms: Terms,
     /// empty until the first pass
     assets: Vec<Asset>,
     reports: HashMap<String, Report>,
+    /// those of the quotes a repeat may get: they need no proof of work
+    client_refs: HashSet<String>,
 }
 
 impl Published {
     fn new(terms: Terms) -> Self {
         Self {
             accepting_quotes: false,
+            pow_difficulty: terms.max_pow_difficulty,
             terms,
             assets: vec![],
             reports: HashMap::new(),
+            client_refs: HashSet::new(),
         }
     }
 }
@@ -166,6 +183,11 @@ impl Service {
     /// a coin that large.
     pub fn accepting_quotes(&self) -> bool {
         self.shared.published.read().expect("lock").accepting_quotes
+    }
+
+    /// The proof of work a new quote needs now.
+    pub fn pow_difficulty(&self) -> u32 {
+        self.shared.published.read().expect("lock").pow_difficulty
     }
 
     pub fn terms(&self) -> Terms {
@@ -211,9 +233,26 @@ impl Service {
         true
     }
 
-    pub async fn quote(&self, request: QuoteRequest) -> Result<Quote, QuoteError> {
+    pub async fn quote(&self, request: QuoteRequest, proof: Proof) -> Result<Quote, QuoteError> {
+        // before it takes a place in the queue. The sponsor checks again, against the difficulty
+        // as it is then
+        {
+            let published = self.shared.published.read().expect("lock");
+            let client_ref = request.client_ref.as_deref().unwrap_or_default();
+            let difficulty = published.pow_difficulty;
+            if !published.client_refs.contains(client_ref)
+                && !proof.meets(client_ref, difficulty, now())
+            {
+                return Err(QuoteError::Refused(Error::InvalidPow { difficulty }));
+            }
+        }
         let (reply, answer) = oneshot::channel();
-        self.ask(Command::Quote { request, reply }, answer).await
+        let command = Command::Quote {
+            request,
+            proof,
+            reply,
+        };
+        self.ask(command, answer).await
     }
 
     /// Give back a quote that won't be paid, see [`Sponsor::cancel`].
@@ -303,7 +342,7 @@ fn run(
             out_of_coins = matches!(ready, Err(Error::NoFunds(_)));
             let trouble = last_trouble.is_some_and(|at| at.elapsed() < RETRY);
             publish(
-                &sponsor,
+                &mut sponsor,
                 &config,
                 passed.is_ok() && ready.is_ok() && !trouble,
                 shared,
@@ -312,7 +351,11 @@ fn run(
             next_pass = last_pass + config.poll;
         }
         match commands.recv_timeout(next_pass.saturating_duration_since(Instant::now())) {
-            Ok(Command::Quote { request, reply }) => {
+            Ok(Command::Quote {
+                request,
+                proof,
+                reply,
+            }) => {
                 // the wallet may have given up meanwhile. Or we are stopping: dropping the reply
                 // tells the wallet we're unavailable, and gives it no invoice nobody will follow
                 if reply.is_closed() || shared.stopping.load(Ordering::SeqCst) {
@@ -325,6 +368,14 @@ fn run(
                         let _ = reply.send(repeated.map(|q| q.expect("repeated")));
                         continue;
                     }
+                }
+                // as it is now, not as last published
+                let difficulty = pow_difficulty(&mut sponsor, &config);
+                shared.published.write().expect("lock").pow_difficulty = difficulty;
+                let client_ref = request.client_ref.as_deref().unwrap_or_default();
+                if !proof.meets(client_ref, difficulty, now()) {
+                    let _ = reply.send(Err(Error::InvalidPow { difficulty }));
+                    continue;
                 }
                 match quote(&mut sponsor, &request) {
                     // we began stopping meanwhile: nobody has seen the invoice, so it can go
@@ -339,6 +390,7 @@ fn run(
                         let report = sponsor.report(&id).expect("just quoted");
                         let mut published = shared.published.write().expect("lock");
                         published.reports.insert(id.clone(), report);
+                        published.client_refs.extend(quote.client_ref.clone());
                         drop(published);
                         // too late: nobody has seen the invoice, so it can go at once
                         if let Err(Ok(quote)) = reply.send(Ok(quote)) {
@@ -385,7 +437,20 @@ fn quote(sponsor: &mut Sponsor, request: &QuoteRequest) -> Result<Quote, Error> 
     sponsor.quote_request(request)
 }
 
-fn publish(sponsor: &Sponsor, config: &Config, accepting_quotes: bool, shared: &Shared) {
+/// See [`pow::difficulty`]. The highest if we can't count the slots.
+fn pow_difficulty(sponsor: &mut Sponsor, config: &Config) -> u32 {
+    let max = config.max_pow_difficulty;
+    match sponsor.free_slots() {
+        Ok((free, total)) => pow::difficulty(free, total, max),
+        Err(e) => {
+            log::warn!("counting UTXO slots: {e}");
+            max
+        }
+    }
+}
+
+fn publish(sponsor: &mut Sponsor, config: &Config, accepting_quotes: bool, shared: &Shared) {
+    let pow_difficulty = pow_difficulty(sponsor, config);
     let pricing = sponsor.pricing();
     let assets = sponsor.assets().iter().map(|asset_id| Asset {
         asset_id: asset_id.clone(),
@@ -394,9 +459,11 @@ fn publish(sponsor: &Sponsor, config: &Config, accepting_quotes: bool, shared: &
     });
     let published = Published {
         accepting_quotes,
+        pow_difficulty,
         terms: Terms::new(sponsor, config),
         assets: assets.collect(),
         reports: sponsor.reports(),
+        client_refs: sponsor.client_refs(),
     };
     *shared.published.write().expect("lock") = published;
 }
@@ -417,8 +484,12 @@ pub(crate) mod tests {
             },
             quote_ttl_secs: 3_600,
             keep_secs: 604_800,
+            max_pow_difficulty: 24,
         }
     }
+
+    /// What the fake asks for: quick to compute, but not met by chance.
+    pub(crate) const FAKE_POW_DIFFICULTY: u32 = 8;
 
     /// A service whose sponsor only answers quote requests, with `answer`.
     pub(crate) fn fake(
@@ -427,6 +498,7 @@ pub(crate) mod tests {
     ) -> Service {
         let (service, commands) = Service::new(Published {
             accepting_quotes: true,
+            pow_difficulty: FAKE_POW_DIFFICULTY,
             terms: terms(),
             assets: vec![Asset {
                 asset_id: "rgb:usdt".to_string(),
@@ -434,12 +506,24 @@ pub(crate) mod tests {
                 max_fee_amount: 2_320,
             }],
             reports: reports.clone(),
+            client_refs: HashSet::new(),
         });
         thread::spawn(move || {
             for command in commands {
                 match command {
-                    Command::Quote { request, reply } => {
-                        let _ = reply.send(answer(&request));
+                    Command::Quote {
+                        request,
+                        proof,
+                        reply,
+                    } => {
+                        let client_ref = request.client_ref.as_deref().unwrap_or_default();
+                        let answered = match proof.meets(client_ref, FAKE_POW_DIFFICULTY, now()) {
+                            true => answer(&request),
+                            false => Err(Error::InvalidPow {
+                                difficulty: FAKE_POW_DIFFICULTY,
+                            }),
+                        };
+                        let _ = reply.send(answered);
                     }
                     // a quote that the fake knows has a payment
                     Command::Cancel { quote_id, reply } => {
@@ -496,16 +580,41 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn quote_requests_beyond_the_queue_are_refused() {
-        let (service, commands) = Service::new(Published::new(terms()));
+    fn bad_proof_takes_no_place_in_the_queue() {
+        let (service, _commands) = Service::new(Published::new(terms()));
         for _ in 0..MAX_WAITING {
             service.commands.try_send(Command::Notify).unwrap();
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let busy = rt.block_on(service.quote(request()));
+        let client_ref = "a".repeat(32);
+        let request = QuoteRequest {
+            client_ref: Some(client_ref.clone()),
+            ..request()
+        };
+        let refused = rt.block_on(service.quote(request.clone(), Proof::solve("", 0, 0)));
+        assert!(matches!(
+            refused,
+            Err(QuoteError::Refused(Error::InvalidPow { difficulty: 24 }))
+        ));
+        // a repeat needs none, so it gets as far as the queue
+        let published = &service.shared.published;
+        published.write().unwrap().client_refs.insert(client_ref);
+        let busy = rt.block_on(service.quote(request, Proof::solve("", 0, 0)));
+        assert!(matches!(busy, Err(QuoteError::Busy)));
+    }
+
+    #[test]
+    fn quote_requests_beyond_the_queue_are_refused() {
+        let (service, commands) = Service::new(Published::new(terms()));
+        service.shared.published.write().unwrap().pow_difficulty = 0;
+        for _ in 0..MAX_WAITING {
+            service.commands.try_send(Command::Notify).unwrap();
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let busy = rt.block_on(service.quote(request(), Proof::solve("", 0, 0)));
         assert!(matches!(busy, Err(QuoteError::Busy)));
         drop(commands);
-        let stopped = rt.block_on(service.quote(request()));
+        let stopped = rt.block_on(service.quote(request(), Proof::solve("", 0, 0)));
         assert!(matches!(stopped, Err(QuoteError::Unavailable)));
     }
 }
