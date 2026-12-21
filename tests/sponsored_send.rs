@@ -1467,6 +1467,43 @@ fn dropped_package_is_submitted_again() {
 }
 
 #[test]
+fn dropped_package_expires_once_too_late() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // once the flag is set, the node doesn't know any TX
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    let sponsor_node = node_behind(move |request, reply| {
+        if request.contains("getrawtransaction") && flag.load(Ordering::SeqCst) {
+            return Some(r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#.to_string());
+        }
+        Some(reply)
+    });
+    let mut w = world_with_times(sponsor_node, 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    dropped.store(true, Ordering::SeqCst);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Expired
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(report.released);
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("dropped, and too late to submit again")
+    );
+}
+
+#[test]
 fn refused_package_holds_no_coin() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();

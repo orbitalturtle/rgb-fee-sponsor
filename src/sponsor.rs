@@ -138,6 +138,8 @@ pub(crate) enum Progress {
     Released,
     /// the wallet gave the quote back before paying it
     Cancelled,
+    /// the nodes dropped our package, and it was too late to submit it again
+    Dropped,
 }
 
 impl Progress {
@@ -149,6 +151,7 @@ impl Progress {
             Self::Acked => "acked",
             Self::Released => "released",
             Self::Cancelled => "cancelled",
+            Self::Dropped => "dropped",
         }
     }
 
@@ -159,6 +162,7 @@ impl Progress {
             Self::Acked => "another recipient refused, or didn't accept in time",
             Self::Released => "not broadcast in time",
             Self::Cancelled => "cancelled",
+            Self::Dropped => "dropped, and too late to submit again",
         }
     }
 }
@@ -224,7 +228,7 @@ impl Entry {
     pub fn report(&self) -> Report {
         let mut report = Report {
             state: "",
-            released: self.progress == Progress::Released,
+            released: matches!(self.progress, Progress::Released | Progress::Dropped),
             txid: self.txid,
             child_txid: None,
             fee_rate: None,
@@ -251,7 +255,7 @@ impl Entry {
                     report.reason = Some("too low, of another asset or invalid".to_string());
                     "nacked"
                 }
-                Progress::Acked | Progress::Released => {
+                Progress::Acked | Progress::Released | Progress::Dropped => {
                     report.reason = Some(self.progress.expiry_reason().to_string());
                     "expired"
                 }
@@ -866,8 +870,15 @@ impl Sponsor {
                 self.pool.release(&coin);
                 return Ok(None);
             }
-            // too late to submit it again
+            // too late to submit it again: the others may have failed the transfer
             if now() > entry.submit_by {
+                let coin = package.coin;
+                self.update(id, |e| {
+                    e.package = None;
+                    e.progress = Progress::Dropped;
+                    e.set_state(TransferState::Expired);
+                })?;
+                self.pool.release(&coin);
                 return Ok(None);
             }
         }

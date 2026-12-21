@@ -110,8 +110,6 @@ Still to do after submitting:
 - If the package is submitted in time but confirms only after rgb-lib's deadline (at least 48 hours
   after the quote), the RGB wallet has already failed the transfer. The Fee Sponsor then paid the
   Bitcoin fee but its wallet doesn't show the asset, and the quote stays `Confirmed`.
-- If nodes drop a package and it's too late to submit it again, the quote stays `Submitted` and its
-  coin reserved until a restart.
 - A transfer is done after one confirmation and not followed any more, so a reorg goes unnoticed.
 - A fee is only raised as far as the coin in use can pay. The pool's `coin_value` should therefore
   cover the largest parent at `max_fee_rate`.
