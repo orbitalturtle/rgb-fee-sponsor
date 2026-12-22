@@ -10,7 +10,7 @@ use std::{
 use rgb_lib::{
     TransferStatus,
     bitcoin::{Address, Amount, Network, ScriptBuf, Transaction, TxOut, Txid},
-    wallet::Invoice,
+    wallet::{Invoice, Transfer},
 };
 
 use crate::{
@@ -20,6 +20,7 @@ use crate::{
     pool::{Coin, Pool},
     pricing::{CHILD_VSIZE, Pricing, TOPUP_TX_VSIZE, TOPUP_VSIZE, package_sats},
     rpc::BitcoindRpc,
+    store::Store,
     validator::{Reject, check_parent},
 };
 
@@ -167,6 +168,18 @@ impl Progress {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let all = [
+            Self::Quoted,
+            Self::Received,
+            Self::Acked,
+            Self::Released,
+            Self::Cancelled,
+            Self::Dropped,
+        ];
+        all.into_iter().find(|p| p.name() == name)
+    }
+
     /// Why a transfer that got this far expired.
     fn expiry_reason(self) -> &'static str {
         match self {
@@ -217,6 +230,10 @@ pub(crate) struct Entry {
     pub quoted_fee_rate: u64,
     /// confirmations of the parent
     pub confirmations: u64,
+    /// asset units we received, once settled
+    pub received_amount: Option<u64>,
+    /// the fee our confirmed child paid
+    pub paid_sats: Option<u64>,
     /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
     /// lost
     pub package: Option<Package>,
@@ -238,6 +255,13 @@ impl Entry {
         }
         if let TransferState::SubmittedByOthers { parent_txid } = &state {
             self.txid = Some(*parent_txid);
+        }
+        // a reorg took our child out again
+        if !matches!(
+            state,
+            TransferState::Confirmed { .. } | TransferState::Settled { .. } | TransferState::Failed
+        ) {
+            self.paid_sats = None;
         }
         self.state = state;
     }
@@ -325,6 +349,17 @@ impl Package {
         child.map(|c| c.fee_rate)
     }
 
+    /// The fee its child `txid` pays, in sats.
+    fn fee_sats(&self, txid: &Txid) -> Option<u64> {
+        let child = self
+            .children
+            .iter()
+            .find(|c| c.tx.compute_txid() == *txid)?;
+        let anchor = self.parent.output.last().map_or(Amount::ZERO, |o| o.value);
+        let spent: Amount = child.tx.output.iter().map(|o| o.value).sum();
+        Some((self.coin.value + anchor).to_sat() - spent.to_sat())
+    }
+
     /// The highest fee rate the coin can pay, in sat/vB, after `topup`.
     fn max_fee_rate(&self, topup: Option<&Topup>) -> u64 {
         let sats = self.coin.value.to_sat().saturating_sub(MIN_CHANGE_SATS);
@@ -355,41 +390,60 @@ pub struct Sponsor {
     /// the Fee Sponsor's own Bitcoin Core node: looks up coins and inputs, submits packages and
     /// follows their confirmations
     bitcoind_rpc: BitcoindRpc,
+    /// where the quotes and the pool's split are kept over a restart
+    store: Store,
     /// the open transfers and the recently finished ones, by quote ID. Change them with `update`
     quotes: HashMap<String, Entry>,
 }
 
 impl Sponsor {
+    /// Goes on with what is in `store`, which belongs to `wallet` and `pool`.
     pub fn new(
         pricing: Pricing,
         quote_ttl_secs: u64,
         submit_window_secs: u64,
         wallet: FeeWallet,
-        pool: Pool,
+        mut pool: Pool,
         bitcoind_rpc: BitcoindRpc,
-    ) -> Self {
-        Self {
+        mut store: Store,
+    ) -> Result<Self, Error> {
+        let entries = store.load()?;
+        let packages = entries
+            .iter()
+            .filter_map(|e| Some(e.package.as_ref()?.coin));
+        let topups = entries.iter().filter_map(|e| e.topup_sent.as_ref()?.1);
+        let coins = packages.chain(topups);
+        pool.restore(coins, store.load_split()?);
+        let entries = entries.into_iter();
+        let mut sponsor = Self {
             pricing,
             quote_ttl_secs,
             submit_window_secs,
             wallet,
             pool,
             bitcoind_rpc,
-            quotes: HashMap::new(),
+            store,
+            quotes: entries.map(|e| (e.quote.quote_id.clone(), e)).collect(),
+        };
+        // if we stopped after making an invoice and before saving its quote, nobody has seen it
+        let quotes = &sponsor.quotes;
+        // a payment to it would be taken, and nothing submitted, so we don't start while one can
+        // still be paid
+        let withdrawn = sponsor
+            .wallet
+            .withdraw_unknown(|id| quotes.contains_key(id))
+            .inspect_err(|_| log::error!("can't withdraw the invoices without a quote"))?;
+        if withdrawn > 0 {
+            log::info!("withdrew {withdrawn} invoices without a quote");
         }
+        Ok(sponsor)
     }
 
-    /// Give up on the unpaid invoices of quotes we don't know. Returns how many.
-    pub fn withdraw_unknown_invoices(&mut self) -> Result<usize, Error> {
-        let quotes = &self.quotes;
-        self.wallet.withdraw_unknown(|id| quotes.contains_key(id))
-    }
-
-    /// Change a transfer. Every change goes through here, so that it can be saved before it takes
-    /// effect. Not at all if that fails.
+    /// Change a transfer: in the database first, and not at all if that fails.
     fn update(&mut self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<(), Error> {
         let mut entry = self.quotes[id].clone();
         change(&mut entry);
+        self.store.save(&entry)?;
         self.quotes.insert(id.to_string(), entry);
         Ok(())
     }
@@ -413,7 +467,8 @@ impl Sponsor {
     pub fn refill_pool(&mut self) -> Result<Option<Txid>, Error> {
         // no quote waits for it, so it can wait for fees to drop
         let fee_rate = self.pricing.fee_rate.min(self.pricing.max_fee_rate);
-        self.pool.refill(&self.bitcoind_rpc, fee_rate)
+        self.pool
+            .refill(&self.bitcoind_rpc, &mut self.store, fee_rate)
     }
 
     /// Refuse a quote that we would never give.
@@ -453,11 +508,13 @@ impl Sponsor {
         if let Some(transfer) = self.wallet.transfer(&quote.asset_id, &quote.quote_id)? {
             self.wallet.withdraw(&transfer)?;
         }
+        self.store.remove(&quote.quote_id)?;
         self.quotes.remove(&quote.quote_id);
         Ok(())
     }
 
-    /// Forget the transfers that reached a final state at least `keep_secs` ago.
+    /// Forget the transfers that reached a final state at least `keep_secs` ago. They stay in the
+    /// database.
     pub fn forget_finished(&mut self, keep_secs: u64) {
         let now = now();
         self.quotes.retain(|_, e| {
@@ -600,9 +657,17 @@ impl Sponsor {
             fee_rate: None,
             quoted_fee_rate: self.pricing.fee_rate,
             confirmations: 0,
+            received_amount: None,
+            paid_sats: None,
             package: None,
             topup_sent: None,
         };
+        if let Err(e) = self.store.save(&entry) {
+            if let Err(e) = self.withdraw(&quote) {
+                log::warn!("withdrawing quote {}: {e}", quote.quote_id);
+            }
+            return Err(e);
+        }
         self.quotes.insert(quote.quote_id.clone(), entry);
         Ok(quote)
     }
@@ -625,7 +690,8 @@ impl Sponsor {
             return Err(in_use());
         }
         let transfer = self.wallet.transfer(&entry.quote.asset_id, quote_id)?;
-        if let Some(transfer) = transfer {
+        // unless an earlier try failed it but couldn't save that
+        if let Some(transfer) = transfer.filter(|t| !is_withdrawn(t)) {
             // a payment may have arrived since the last pass
             if transfer.status != TransferStatus::WaitingCounterparty {
                 return Err(in_use());
@@ -788,6 +854,17 @@ impl Sponsor {
                 if (txid, progress) != (entry.txid, entry.progress) {
                     self.update(id, |e| (e.txid, e.progress) = (txid, progress))?;
                 }
+                if is_withdrawn(&transfer) {
+                    // we stopped before saving that. Before the expiry, only `cancel` does it
+                    let cancelled = now() < quote.expires_at;
+                    self.update(id, |e| {
+                        if cancelled {
+                            e.progress = Progress::Cancelled;
+                        }
+                        e.set_state(TransferState::Expired);
+                    })?;
+                    return Ok(None);
+                }
                 if fee_wallet::is_failed(&transfer) {
                     return Ok(Some(TransferState::Failed));
                 }
@@ -872,12 +949,13 @@ impl Sponsor {
                     }
                     return Ok(Some(TransferState::Failed));
                 }
-                if !transfer.is_some_and(|t| fee_wallet::is_settled(&t)) {
+                let Some(settled) = transfer.filter(fee_wallet::is_settled) else {
                     return Ok(None);
-                }
+                };
                 let coin = self.quotes[id].package.as_ref().map(|p| p.coin);
                 self.update(id, |e| {
                     e.package = None;
+                    e.received_amount = Some(fee_wallet::received(&settled).amount);
                     e.set_state(TransferState::Settled {
                         parent_txid,
                         child_txid,
@@ -907,6 +985,10 @@ impl Sponsor {
         let parent = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
         let ours = self.live_child(&package)?;
         let spent = matches!(ours, Some((_, 1..)));
+        let paid_sats = match ours {
+            Some((txid, 1..)) => package.fee_sats(&txid),
+            _ => None,
+        };
         // somebody else's child paid for the parent, or its inputs went elsewhere
         let free = !spent
             && (parent.is_some_and(|c| c > 0)
@@ -915,7 +997,10 @@ impl Sponsor {
                     .double_spent_input(&package.parent)?
                     .is_some());
         if spent || free {
-            self.update(id, |e| e.package = None)?;
+            self.update(id, |e| {
+                e.package = None;
+                e.paid_sats = paid_sats;
+            })?;
         }
         if spent {
             self.pool.spent(&package.coin);
@@ -966,6 +1051,7 @@ impl Sponsor {
         if parent.is_some_and(|c| c > 0) {
             let child_txid = live.map(|(txid, _)| txid);
             let fee_rate = child_txid.and_then(|txid| package.fee_rate(&txid));
+            let paid_sats = child_txid.and_then(|txid| package.fee_sats(&txid));
             let coin = package.coin;
             // ours stays until the transfer settles, in case a reorg takes the parent out again
             let ours = child_txid.is_some();
@@ -974,6 +1060,7 @@ impl Sponsor {
                     e.package = None;
                 }
                 e.fee_rate = fee_rate;
+                e.paid_sats = paid_sats;
                 e.set_state(TransferState::Confirmed {
                     parent_txid,
                     child_txid,
@@ -1088,6 +1175,7 @@ impl Sponsor {
                 if spent.is_none() && now() > self.quotes[id].submit_by {
                     self.update(id, |e| {
                         e.progress = Progress::Dropped;
+                        e.set_state(TransferState::Expired);
                     })?;
                     return Ok(Some(TransferState::Expired));
                 }
@@ -1196,6 +1284,11 @@ impl Sponsor {
         self.bitcoind_rpc.submit_package(&parent, &tx)?;
         Ok(txid)
     }
+}
+
+/// Whether we failed the invoice ourselves, before a payment arrived.
+fn is_withdrawn(transfer: &Transfer) -> bool {
+    fee_wallet::is_failed(transfer) && !fee_wallet::has_payment(transfer)
 }
 
 fn double_spent(input: usize) -> TransferState {
@@ -1363,6 +1456,8 @@ mod tests {
             fee_rate: None,
             quoted_fee_rate: PRICING.fee_rate,
             confirmations: 0,
+            received_amount: None,
+            paid_sats: None,
             package: None,
             topup_sent: None,
         }
@@ -1517,5 +1612,39 @@ mod tests {
         let owed = [entry(confirmed_by_others(), topup(10_000))];
         assert_eq!(check(&[plain().to_sat(); 3], &owed), Err(topup_coin));
         assert_eq!(check(&[topup_coin.to_sat(); 3], &owed), Ok(()));
+    }
+
+    #[test]
+    fn every_state_is_kept_in_the_store() {
+        let (parent_txid, child_txid) = (parent(), Txid::from_byte_array([1; 32]));
+        let states = [
+            TransferState::Quoted,
+            TransferState::Failed,
+            TransferState::Expired,
+            TransferState::Unpaid("underpaid".to_string()),
+            TransferState::Submitted {
+                parent_txid,
+                child_txid,
+            },
+            TransferState::SubmittedByOthers { parent_txid },
+            confirmed_by_others(),
+            TransferState::Settled {
+                parent_txid,
+                child_txid: Some(child_txid),
+            },
+        ];
+        // once accepted, the API shows a failed transfer as expired
+        for progress in [Progress::Quoted, Progress::Acked] {
+            for state in &states {
+                let mut store = Store::in_memory().unwrap();
+                let mut saved = entry(TransferState::Quoted, None);
+                saved.progress = progress;
+                saved.set_state(state.clone());
+                store.save(&saved).unwrap();
+                let loaded = store.load().unwrap().remove(0);
+                assert_eq!(loaded.state, *state);
+                assert_eq!(loaded.progress, saved.progress);
+            }
+        }
     }
 }

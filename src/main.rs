@@ -14,7 +14,7 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    SUBMIT_WINDOW_SECS, Service, Sponsor, Topup, api, coin_value,
+    SUBMIT_WINDOW_SECS, Service, Sponsor, Store, Topup, api, coin_value,
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
     pow::POW_WINDOW_SECS,
@@ -42,7 +42,7 @@ type Result<T> = std::result::Result<T, Box<dyn StdError>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// the keys and the RGB wallet
+    /// the keys, the RGB wallet and the database
     data_dir: PathBuf,
     #[serde(default = "default_listen")]
     listen: SocketAddr,
@@ -148,6 +148,7 @@ fn run(path: &Path) -> Result<()> {
     let settings: Settings = toml::from_str(&text)
         .map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()))?;
 
+    // the sponsor may not be set up inside the runtime, see `Store`
     let rt = tokio::runtime::Runtime::new()?;
     let listener = rt
         .block_on(TcpListener::bind(settings.listen))
@@ -172,6 +173,7 @@ fn run(path: &Path) -> Result<()> {
     let signals = (&mut interrupt, &mut terminate);
     // even if serving fails, the sponsor finishes its pass
     let served = rt.block_on(serve(listener, service.clone(), &thread, signals));
+    // what is open carries on at the next start
     log::info!("stopping after the current pass, which can take minutes: again to stop now");
     rt.spawn(async move {
         tokio::select! {
@@ -264,7 +266,7 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
         pool.address()
     );
 
-    let mut sponsor = Sponsor::new(
+    Ok(Sponsor::new(
         Pricing {
             fee_rate: pricing.fee_rate,
             max_fee_rate: pricing.max_fee_rate,
@@ -277,16 +279,8 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
         fee_wallet(settings, &keys)?,
         pool,
         node,
-    );
-    // a payment to an invoice without a quote would be taken, and nothing submitted, so we don't
-    // start while one can still be paid
-    let withdrawn = sponsor
-        .withdraw_unknown_invoices()
-        .map_err(|e| format!("withdrawing invoices without a quote: {e}"))?;
-    if withdrawn > 0 {
-        log::info!("withdrew {withdrawn} invoices without a quote");
-    }
-    Ok(sponsor)
+        Store::open(&settings.data_dir.join("fee-sponsor.db"))?,
+    )?)
 }
 
 /// The keys of both wallets, from the mnemonic in the file at `path`. Makes new ones at the first

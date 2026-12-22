@@ -16,6 +16,8 @@ env_logger = { version = "0.11", default-features = false, features = ["humantim
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# the version rgb-lib uses, since only one can link SQLite
+sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"

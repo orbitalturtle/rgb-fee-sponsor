@@ -21,6 +21,7 @@ output and a pool UTXO and pays for both.
 | `child` | Builds and signs the v3 child |
 | `rpc` | Client of a Bitcoin Core 29+ node with `-txindex`: `gettxout`, `submitpackage`, `scantxoutset` |
 | `sponsor` | The loop: quote → check → fund and submit → confirmed → settled |
+| `store` | The database (SQLite): quotes, the children built for them and the pool's split |
 | `service` | Runs the loop on its own thread and answers requests from what it last published |
 | `api` | The JSON-RPC methods of the spec |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
@@ -95,8 +96,9 @@ also confirms the RGB wallet's new UTXOs.
 
 The assets it earns stay in the RGB wallet: there is no command to send them out yet.
 
-The data directory holds the keys and the RGB wallet. They belong together: back up all of it, and
-never start from an old copy. The other settings are explained in `settings.example.toml`.
+The data directory holds the keys, the RGB wallet and the database (`fee-sponsor.db`). They belong
+together: back up all of it, and never start from an old copy. The other settings are explained in
+`settings.example.toml`.
 
 ### The pool's coins
 

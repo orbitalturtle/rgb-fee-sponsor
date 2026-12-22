@@ -258,6 +258,11 @@ pub fn is_failed(transfer: &Transfer) -> bool {
     transfer.status == TransferStatus::Failed
 }
 
+/// Whether a payment has arrived, even one we refused: rgb-lib marks the proxy it came through.
+pub fn has_payment(transfer: &Transfer) -> bool {
+    transfer.transport_endpoints.iter().any(|e| e.used)
+}
+
 /// Whether we have accepted the payment, and the transfer hasn't failed.
 pub fn is_accepted(transfer: &Transfer) -> bool {
     matches!(

@@ -1,6 +1,6 @@
 # Settings for the regtest stack of `./regtest.sh start`.
 
-# The keys and the RGB wallet. Back it up as a whole.
+# The keys, the RGB wallet and the database. Back it up as a whole.
 data_dir = "data"
 # Keep it local: the API has no authentication yet.
 listen = "127.0.0.1:3200"

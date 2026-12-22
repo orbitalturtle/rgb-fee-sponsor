@@ -43,7 +43,8 @@ pub struct Config {
     /// time between two looks at the pool's coins. Each reads the node's whole UTXO set, which
     /// holds up quotes and passes
     pub refill: Duration,
-    /// how long finished transfers can still be looked up, in seconds
+    /// how long finished transfers can still be looked up, in seconds. Afterwards they are only in
+    /// the database
     pub keep_secs: u64,
     /// the proof of work quotes need once the UTXO slots run out, in leading zero bits. 0 needs
     /// none
@@ -162,8 +163,15 @@ pub struct Service {
 
 impl Service {
     /// Run the sponsor. The thread gives it back once it stops.
-    pub fn start(sponsor: Sponsor, config: Config) -> (Self, JoinHandle<Sponsor>) {
-        let (service, commands) = Self::new(Published::new(Terms::new(&sponsor, &config)));
+    pub fn start(mut sponsor: Sponsor, config: Config) -> (Self, JoinHandle<Sponsor>) {
+        // wallets may ask about their transfers before the first pass is done, which can take
+        // minutes
+        sponsor.forget_finished(config.keep_secs);
+        let (service, commands) = Self::new(Published {
+            reports: sponsor.reports(),
+            client_refs: sponsor.client_refs(),
+            ..Published::new(Terms::new(&sponsor, &config))
+        });
         let shared = service.shared.clone();
         let thread = thread::spawn(move || run(sponsor, config, &commands, &shared));
         (service, thread)
@@ -404,7 +412,7 @@ fn run(
                     }
                     Err(e) => {
                         log::info!("no quote: {e}");
-                        if matches!(e, Error::Rgb(_) | Error::Rpc(_)) {
+                        if matches!(e, Error::Rgb(_) | Error::Rpc(_) | Error::Store(_)) {
                             last_trouble = Some(Instant::now());
                             shared.published.write().expect("lock").accepting_quotes = false;
                         }
