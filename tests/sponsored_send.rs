@@ -1685,6 +1685,17 @@ fn topup_is_sent_on_its_own_if_somebody_else_pays() {
     assert!(has_colored_coin(&mut w.sender, 3_000));
 }
 
+fn assert_submitted_by_others(w: &World, quote: &Quote, txid: Txid) {
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::SubmittedByOthers { parent_txid: txid }
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.state, "submitted");
+    assert_eq!((report.txid, report.child_txid), (Some(txid), None));
+    assert_eq!((report.fee_rate, report.confirmations), (None, Some(0)));
+}
+
 #[test]
 fn parent_paid_by_somebody_else_settles() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1708,10 +1719,7 @@ fn parent_paid_by_somebody_else_settles() {
     node().submit_package(&parent, &child).unwrap();
 
     assert!(w.sponsor.tick().unwrap().is_empty());
-    assert_eq!(
-        *w.sponsor.status(&quote.quote_id).unwrap(),
-        TransferState::Quoted
-    );
+    assert_submitted_by_others(&w, &quote, txid);
     mine(1);
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Settled { .. })
@@ -1754,6 +1762,16 @@ fn parent_confirmed_before_its_release_to_us_settles() {
         .unwrap();
     let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
     node().submit_package(&parent, &child).unwrap();
+    // followed from `acked` on, though it hasn't been released to us
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(
+        w.sponsor
+            .wallet()
+            .released_parent(&quote.quote_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_submitted_by_others(&w, &quote, txid);
     mine(1);
     // until the indexer has the block, our wallet would still ask the proxy
     sleep(Duration::from_secs(5));

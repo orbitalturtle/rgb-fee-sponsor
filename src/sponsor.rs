@@ -105,6 +105,10 @@ pub enum TransferState {
     Unpaid(String),
     /// `child_txid` changes whenever the fee is raised
     Submitted { parent_txid: Txid, child_txid: Txid },
+    /// somebody else, e.g. the sender, submitted the parent with a child of their own before we
+    /// did: we follow it, and get our fee all the same once it confirms. The API shows it as
+    /// `submitted`, with no child
+    SubmittedByOthers { parent_txid: Txid },
     /// `child_txid` is `None` if somebody else's child paid for the parent
     Confirmed {
         parent_txid: Txid,
@@ -119,7 +123,10 @@ pub enum TransferState {
 impl TransferState {
     fn is_final(&self) -> bool {
         match self {
-            Self::Quoted | Self::Submitted { .. } | Self::Confirmed { .. } => false,
+            Self::Quoted
+            | Self::Submitted { .. }
+            | Self::SubmittedByOthers { .. }
+            | Self::Confirmed { .. } => false,
             Self::Failed | Self::Expired | Self::Unpaid(_) | Self::Settled { .. } => true,
         }
     }
@@ -222,6 +229,9 @@ impl Entry {
             // also if it confirmed before it was released to us
             self.progress = Progress::Released;
         }
+        if let TransferState::SubmittedByOthers { parent_txid } = &state {
+            self.txid = Some(*parent_txid);
+        }
         self.state = state;
     }
 
@@ -267,6 +277,10 @@ impl Entry {
             TransferState::Unpaid(reason) => {
                 report.reason = Some(reason.clone());
                 "unpaid"
+            }
+            TransferState::SubmittedByOthers { .. } => {
+                report.confirmations = Some(0);
+                "submitted"
             }
             TransferState::Submitted { child_txid, .. } => {
                 report.child_txid = Some(*child_txid);
@@ -724,31 +738,20 @@ impl Sponsor {
                     return Ok(Some(TransferState::Failed));
                 }
                 let Some(parent) = self.wallet.released_parent(id)? else {
-                    // somebody else may have broadcast it before it was released to us
+                    // somebody else may have broadcast it before it was released to us, e.g. the
+                    // sender, who has it from the start
                     if fee_wallet::is_accepted(&transfer)
                         && let Some(parent_txid) = fee_wallet::received(&transfer).txid
-                        && let Some(1..) = self.bitcoind_rpc.tx_confirmations(&parent_txid)?
+                        && let Some(state) = self.submitted_by_others(parent_txid)?
                     {
-                        return Ok(Some(TransferState::Confirmed {
-                            parent_txid,
-                            child_txid: None,
-                        }));
+                        return Ok(Some(state));
                     }
                     let expired = self.wallet.expire(&transfer, now())?;
                     return Ok(expired.then_some(TransferState::Expired));
                 };
-                // somebody else may have paid for it with a child of their own: we get our fee all
-                // the same once it confirms
-                let parent_txid = parent.compute_txid();
-                match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
-                    None => {}
-                    Some(0) => return Ok(None),
-                    Some(_) => {
-                        return Ok(Some(TransferState::Confirmed {
-                            parent_txid,
-                            child_txid: None,
-                        }));
-                    }
+                // somebody else may have paid for it with a child of their own
+                if let Some(state) = self.submitted_by_others(parent.compute_txid())? {
+                    return Ok(Some(state));
                 }
                 // past the broadcast deadline the others may have failed the transfer
                 if now() > self.quotes[id].submit_by {
@@ -781,6 +784,11 @@ impl Sponsor {
                 self.fund_and_submit(id, &parent).map(Some)
             }
             TransferState::Submitted { parent_txid, .. } => self.follow(id, parent_txid),
+            // if the nodes drop it, we take over as if nobody had submitted it
+            TransferState::SubmittedByOthers { parent_txid } => Ok(Some(
+                self.submitted_by_others(parent_txid)?
+                    .unwrap_or(TransferState::Quoted),
+            )),
             TransferState::Confirmed {
                 parent_txid,
                 child_txid,
@@ -906,6 +914,19 @@ impl Sponsor {
                 Ok(submitted(last_txid))
             }
         }
+    }
+
+    /// Where a parent stands that somebody else may have submitted, before we did. `None` if no
+    /// node knows it.
+    fn submitted_by_others(&self, parent_txid: Txid) -> Result<Option<TransferState>, Error> {
+        Ok(match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
+            None => None,
+            Some(0) => Some(TransferState::SubmittedByOthers { parent_txid }),
+            Some(_) => Some(TransferState::Confirmed {
+                parent_txid,
+                child_txid: None,
+            }),
+        })
     }
 
     /// Whether our wallet has failed the transfer.
