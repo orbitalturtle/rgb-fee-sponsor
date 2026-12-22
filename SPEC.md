@@ -280,14 +280,16 @@ The sender:
    per input
 2. can estimate the fee with [`asset.list`](#assetlist), then calls
    [`quote.create`](#quotecreate) with a [proof of work](#proof-of-work), and
-   with a [top-up](#top-up) if it is low on sats, which is required
+   with a [top-up](#top-ups) if it needs one, which is then required
 3. checks that the invoice matches the quote: same recipient ID as `quote_id`,
    same asset, amount and expiration, and of `invoice_type`. It must not pay an
    invoice that differs
-4. shows the user the fee and when the quote expires, and asks for approval. It
-   should say that once the recipient has accepted the transfer, cancelling it
-   costs a second fee (see [After the release](#after-the-release)). If the user
-   declines, it should call [`quote.cancel`](#quotecancel)
+4. shows the user the fee and when the quote expires, and asks for approval. If
+   the fee includes a top-up, it must say so and show roughly what the top-up
+   costs (see [Top-ups](#top-ups)). It should say that once the recipient has
+   accepted the transfer, cancelling it costs a second fee (see [After the
+   release](#after-the-release)). If the user declines, it should call
+   [`quote.cancel`](#quotecancel)
 5. builds the transfer again, with the Fee Sponsor as an extra recipient. If the
    TX is now larger than `max_vsize` (e.g. the fee needed one more input), it
    cancels the quote and asks for a new one
@@ -310,18 +312,38 @@ inputs. It must rely on its own wallet and on `ack.get`, never on
 The wallet must ask for top-ups. Without them, a user who doesn't buy bitcoin
 eventually can't send their assets to witness invoices at all, and can't fix
 that from within the wallet. The wallet:
-- must include a top-up in its quote request whenever the sats on the UTXOs it
-  uses for RGB transfers are below 1,000. It counts sats from top-ups that
-  haven't confirmed yet, so it doesn't ask again for each transfer while one is
-  pending
-- must do this on its own, without asking the user: users shouldn't need to
-  know about sats or invoice types
+- must include a top-up in its quote request whenever the sats left after the
+  current transfer couldn't fund another witness payment (see below)
+- must do this on its own, without a separate question to the user
+- must show, with the fee, that it includes a top-up and roughly what that
+  costs. Otherwise the fee looks far too high: with the prices in
+  [`asset.list`](#assetlist), a 240 vB transfer goes from 0.80 to 10.89 USDT
+  with a top-up of 10,000 sats, of which about 10.09 is the top-up:
+  `(topup_vsize × fee_rate + topup_sats) × numerator / denominator`
 - should ask for enough for several witness payments and one
   [cancel](#after-the-release) at a high fee rate, e.g. 10,000 sats, within
   `max_topup_sats`. The same sats pay for a cancel, which takes about 200 vB
-- must not use a Fee Sponsor whose `max_topup_sats` is `0` while it is low on
-  sats, unless there is no other: then it must tell the user that the transfer
-  leaves them unable to pay witness invoices
+- must not use a Fee Sponsor whose `max_topup_sats` is `0` while it needs a
+  top-up, unless there is no other: then it must tell the user that the
+  transfer leaves them unable to pay witness invoices
+
+To decide whether it needs a top-up, the wallet takes the dry run of the current
+transfer and checks whether the sats left could fund another witness payment of
+the same asset:
+- the sats left are those on UTXOs that hold the asset being sent, the change of
+  the current transfer included, and on UTXOs with no allocations. Sats on UTXOs
+  that hold other assets don't count: rgb-lib can't use them for this asset
+- the next payment needs the dust limit for the recipient's output and for the
+  change, and for the Fee Sponsor's output too if `invoice_type` is `witness`.
+  With P2TR outputs that is 660 sats, or 990 with a witness invoice from the Fee
+  Sponsor
+- pending top-ups count, so that the wallet doesn't ask again for each transfer,
+  but not forever, since one may never arrive. A top-up stops counting if its
+  transfer fails, or if it is still unconfirmed at that transfer's [broadcast
+  deadline](#expiration)
+
+This check is easy to get wrong, so the client crate should offer it as a method,
+e.g. `needs_topup()`, instead of each wallet writing its own.
 
 #### After the release
 
@@ -333,6 +355,10 @@ does, the sender:
 - should not pay the recipient another way
 - doesn't broadcast the TX alone: nodes refuse it, since it pays no fee. A
   refusal means waiting for the Fee Sponsor, not a failure
+
+The sender may want to cancel if the TX stays unconfirmed, e.g. because the Fee
+Sponsor didn't pay for it or the package was dropped. Until the transfer confirms
+or is cancelled, the assets on its inputs are locked.
 
 To cancel, it has to get another TX confirmed that spends one of the inputs and
 moves all the assets on it to a UTXO of its own. It pays for that with bitcoin,
@@ -888,7 +914,10 @@ The standard JSON-RPC errors apply to requests that aren't valid calls.
    broadcast deadline, once its proxy has deleted the transfer's data, and frees
    its inputs. rgb-lib also has no way to cancel a released transfer yet
    ([rgb-lib#129](https://github.com/RGB-Tools/rgb-lib/issues/129) would add
-   one). Until rgb-lib changes, wallets can't follow these rules.
+   one). Until rgb-lib changes, wallets can't follow these rules, so this blocks
+   use on mainnet. [Issue
+   #5](https://github.com/orbitalturtle/rgb-fee-sponsor/issues/5) tracks the
+   rgb-lib changes needed before then.
 3. The Fee Sponsor should check the TX before its ACK, so that a refusal leaves
    no released TX behind. Before the ACK it can already check the version, the
    P2A output, that no fee is paid, that the inputs are confirmed and unspent,
@@ -908,12 +937,6 @@ The standard JSON-RPC errors apply to requests that aren't valid calls.
    sender can still submit its signed TX with the child, and the Fee Sponsor may
    no longer follow it. Should the Fee Sponsor spend the coin elsewhere, which
    costs a fee, or accept that risk?
-6. The top-up values are guesses. A wallet must ask for a top-up below 1,000
-   sats, and should ask for about 10,000, enough for several witness payments
-   and one cancel at a high fee rate (see [Top-ups](#top-ups)). Should the
-   threshold be a "should", since the right value depends on the dust limit and
-   address type, and should it be raised so the wallet always keeps enough for
-   a cancel? Is 10,000 a good amount?
 
 ## Future work
 
