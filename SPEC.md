@@ -74,12 +74,10 @@ sequenceDiagram
     rect rgba(155, 89, 182, 0.12)
         F->>P: consignment.get
         R->>P: consignment.get
-        Note over F: check the payment,<br/>pre-sign a child
+        Note over F: check the payment
         Note over R: check the transfer
         F->>P: ack.post
         R->>P: ack.post
-        S->>F: transfer.status
-        F-->>S: pre-signed child
     end
 
     rect rgba(46, 204, 113, 0.12)
@@ -89,7 +87,7 @@ sequenceDiagram
         Note over F: check the TX
         Note over F: submit it with a child<br/>that pays the Bitcoin fee
         opt Fee Sponsor offline
-            Note over S: submit the TX with the<br/>pre-signed child,<br/>before the deadline
+            Note over S,R: wait for it, or anyone with<br/>bitcoin submits the TX with<br/>their own child, before the deadline
         end
     end
 
@@ -112,7 +110,7 @@ released TX are explained in [Paying the Bitcoin fee](#paying-the-bitcoin-fee).
 | the Fee Sponsor refuses the payment | no | `nacked` | fail the transfer |
 | another recipient refuses, or doesn't ACK before the operation expires | no | `expired` | fail the transfer |
 | the released TX fails the Fee Sponsor's checks | yes | `unpaid` | see [After the release](#after-the-release) |
-| the Fee Sponsor doesn't submit the TX | yes | `released` | submit it with the [pre-signed child](#pre-signed-child), before the deadline |
+| the Fee Sponsor doesn't submit the TX | yes | `released` | wait: the Fee Sponsor, or anyone with bitcoin, can still submit it before the deadline |
 | the package is dropped, and it is too late to submit it again | yes | `expired` | see [After the release](#after-the-release) |
 | a TX that spends one of the inputs confirms instead | yes | `unpaid` | fail the transfer once that TX confirms |
 | somebody else's child gets the TX mined | yes | `confirmed` | nothing: the top-up comes [separately](#top-up) |
@@ -127,9 +125,8 @@ that spends one of its outputs and pays for both:
    last output is a P2A (pay-to-anchor), which anyone can spend. It usually holds 0
    sats, or the rest of the inputs if that is too little for a change output.
    Whoever pays the fee collects those sats with the child.
-2. The Fee Sponsor builds and signs the child, usually before the TX is released
-   (see [Pre-signed child](#pre-signed-child)). It spends the P2A output and a
-   coin of the Fee Sponsor's, and pays any top-up.
+2. Once the signed TX is released, the Fee Sponsor builds and signs the child.
+   It spends the P2A output and a coin of the Fee Sponsor's, and pays any top-up.
 3. The Fee Sponsor submits both TXs together, as a package. The fee rate is set at
    this point, not when quoting.
 
@@ -141,6 +138,9 @@ The limits come from the relay rules for version 3 (TRUC) transactions:
 - nodes only take the sender's TX together with a child, since it pays no fee
 
 Anyone with the released TX can build such a child, e.g. a recipient with bitcoin.
+If the Fee Sponsor goes offline after the release, the transfer waits for it to
+come back, or for anyone with bitcoin to submit the TX with their own child
+before the broadcast deadline.
 
 The protocol requires:
 - [rgb-lib PR #8](https://github.com/orbitalturtle/rgb-lib/pull/8) in the sender's
@@ -155,30 +155,6 @@ The protocol requires:
   only from Bitcoin Core 28 on, and only one parent with one child at a time
   (1P1C). So the package reaches miners only through recent nodes, and the Fee
   Sponsor may need several nodes or direct access to miners
-
-### Pre-signed child
-
-The Fee Sponsor should sign a child as soon as it has accepted the payment, and
-hand it to the sender in [`transfer.status`](#transferstatus). The TXID of the
-sender's TX is in the consignment and doesn't depend on the signatures, so the
-child can be signed before the TX is released. The pre-signed child:
-- pays the fee rate at the time it is signed, and any top-up
-- spends a coin that the Fee Sponsor keeps reserved for the transfer
-- is replaced by any child the Fee Sponsor submits later, e.g. to raise the fee
-
-If the Fee Sponsor goes offline after the release, the sender can submit the
-released TX with this child as a package, through any node or service that
-takes packages, so the transfer still goes through. It can also pass the child
-to the recipient. Like the Fee Sponsor, they must not submit it after the
-broadcast deadline (see [Fee Sponsor](#fee-sponsor) for why).
-
-This protects against a Fee Sponsor that is offline, not one that is
-malicious: the Fee Sponsor can still spend the coin elsewhere, which makes the
-child invalid. And if fees rise, the child may pay too little to confirm.
-
-For the Fee Sponsor, the cost is bounded: the child pays a fixed amount of sats,
-its fee and any top-up, so a released TX that would have failed its checks costs
-it at most that.
 
 ### Top-up
 
@@ -262,10 +238,9 @@ red ones are failures. Any state in the dashed box can expire.
 The states are the Fee Sponsor's view of the transfer. If another recipient
 refuses, the transfer stays `acked` until the operation expires: the proxy doesn't
 tell the Fee Sponsor earlier. The sender holds the signed TX from the start, so
-it can submit it before the release, with the [pre-signed
-child](#pre-signed-child) or a child of its own: the transfer then goes from
-`acked` to `submitted`. After `expired` or `unpaid` the TX may still be out
-there: see [After the release](#after-the-release).
+it can submit it before the release, with a child of its own: the transfer then
+goes from `acked` to `submitted`. After `expired` or `unpaid` the TX may still
+be out there: see [After the release](#after-the-release).
 
 ## What each party does
 
@@ -298,8 +273,7 @@ The sender:
    before the quote, allowing for the clock skew between the wallet and the Fee
    Sponsor's `current_time` (see [Expiration](#expiration))
 7. can call [`transfer.notify`](#transfernotify), then
-   [`transfer.status`](#transferstatus) to follow the transfer. It should save
-   the [pre-signed child](#pre-signed-child) as soon as it gets it
+   [`transfer.status`](#transferstatus) to follow the transfer
 8. checks the ACKs with `ack.get`, and completes the transfer once the TX is on
    chain
 
@@ -371,9 +345,10 @@ A missing ACK after the operation expiration means that the TX was never
 released: the transfer can then be failed safely, unless the sender submitted
 the TX itself.
 
-If the Fee Sponsor hasn't submitted the TX well before the broadcast deadline,
-e.g. its state is still `released`, the sender can submit the TX with the
-[pre-signed child](#pre-signed-child) itself.
+If the Fee Sponsor goes offline after the release, e.g. its state stays
+`released`, the transfer waits for it, or for anyone with bitcoin to submit the
+TX with their own child before the broadcast deadline. A sender with enough sats
+can do that itself.
 
 ### Recipient
 
@@ -393,9 +368,8 @@ The Fee Sponsor:
 - NACKs a payment that is below `fee_amount`, of another asset or invalid, and a
   transfer whose sender proxy has a `retention_grace_secs` below its
   `min_retention_grace_secs`
-- should pre-sign a child once it has accepted the payment (see [Pre-signed
-  child](#pre-signed-child)), and keep its coin reserved until the transfer ends
-- submits nothing before the signed TX is released, and then only if:
+- reserves no coin and submits nothing before the signed TX is released, and
+  then only if:
     - it is the TX of the transfer it accepted
     - its size is within `max_vsize`
     - its inputs are unspent and confirmed. It waits for an unconfirmed one, which
@@ -414,7 +388,7 @@ The Fee Sponsor:
   Fee Sponsor's own wallet may no longer credit the fee
 - pays the top-up in every child it submits, and sends it separately if the TX
   confirms with a child of somebody else's. It sends none for a transfer it
-  wasn't paid for, except through a pre-signed child it has already handed out
+  wasn't paid for
 - after a lost reply from its node, checks whether the node has the TX before
   trying again, so that it doesn't tie up a second coin
 - if somebody else broadcasts the TX with a child of their own, follows that TX:
@@ -766,8 +740,7 @@ Errors: [`-1104`](#state), [`-1200`](#request), [`-1300`](#request),
     "child_txid": "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0",
     "fee_rate": "2",
     "confirmations": "0",
-    "topup_txid": "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0",
-    "presigned_child": "03000000000102..."
+    "topup_txid": "0949f665e0563c0a769aee4dbea0f71f958b183985ab892e7745d3c67a0560a0"
   }
 }
 ```
@@ -786,9 +759,6 @@ Result:
   counted once `settled`
 - `topup_txid`: (only with a top-up, once sent) the transaction that pays it:
   `child_txid`, or a separate one if another child got the TX mined
-- `presigned_child`: (from `acked` on, if the Fee Sponsor pre-signs) the
-  [pre-signed child](#pre-signed-child), as a hex-encoded TX. The sender should
-  save it
 - `reason`: (only for `nacked`, `unpaid` and `expired`) why, as text for people to
   read
 
@@ -871,9 +841,9 @@ The standard JSON-RPC errors apply to requests that aren't valid calls.
 - **What it can do.** It can refuse to pay for a released TX, or delay it without
   limit. The sender can't take the TX back: the recipient and the Fee Sponsor both
   hold a valid signed TX, which never expires. The proxy protocol's way out is to
-  spend one of its inputs, which takes bitcoin that this sender may not have. A
-  [pre-signed child](#pre-signed-child) lets the sender go ahead without the Fee
-  Sponsor, unless the Fee Sponsor also spends the child's coin elsewhere.
+  spend one of its inputs, which takes bitcoin that this sender may not have.
+  Anyone with bitcoin can still get the TX mined with their own child, before
+  the deadline.
 - **A late broadcast can destroy assets.** If a wallet gives up on a released TX
   and it confirms later, the sender may have paid the recipient twice, assets
   received since then on its inputs are lost, and so is an asset sent to a blinded
@@ -931,12 +901,6 @@ The standard JSON-RPC errors apply to requests that aren't valid calls.
    real fee: about 400 sats instead of 80 for a 400 vB package at 0.2 sat/vB.
    Should fee rates be in sat/kvB, as integers, or decimal strings, or is the
    overcharge small enough to keep whole sat/vB?
-5. The sender keeps the [pre-signed child](#pre-signed-child) after the
-   transfer ends. If the transfer expires without a release, e.g. because
-   another recipient refused, the Fee Sponsor frees the child's coin, but the
-   sender can still submit its signed TX with the child, and the Fee Sponsor may
-   no longer follow it. Should the Fee Sponsor spend the coin elsewhere, which
-   costs a fee, or accept that risk?
 
 ## Future work
 
@@ -951,6 +915,18 @@ the fee of one. The cancel would be a zero-fee TX like any sponsored transfer,
 spending the released TX's reserved inputs back to the sender and paying the Fee
 Sponsor in an asset. rgb-lib#129 only plans cancels paid in bitcoin, so this
 needs more changes to rgb-lib.
+
+A later version can add a pre-signed child. The Fee Sponsor would sign a child
+once it has accepted the payment and hand it to the sender, who could then
+submit the TX without the Fee Sponsor. The TXID of the sender's TX is in the consignment, so
+the child can be signed before the release. It was left out of this version
+because it only helps if an honest Fee Sponsor goes offline after its ACK and
+before it submits the TX, and only if the sender was online to fetch the child.
+In exchange, the Fee Sponsor would have to reserve a coin before the release.
+Anyone could then lock its coins almost for free: pay a quote with themselves
+as the other recipient, never ACK, and repeat with the same inputs. Without it,
+the coin is reserved only once the TX is released, and the sender can post
+everything and leave.
 
 [JSON-RPC 2.0]: https://www.jsonrpc.org/specification
 [RGB proxy protocol]: https://github.com/RGB-Tools/rgb-http-json-rpc
