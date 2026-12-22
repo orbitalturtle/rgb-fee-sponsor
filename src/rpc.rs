@@ -119,7 +119,19 @@ impl BitcoindRpc {
         // may finish reading between the two calls
         let loaded = self.call("getmempoolinfo", json!([]))?["loaded"].as_bool();
         match self.call("getrawtransaction", json!([txid.to_string(), true])) {
-            Ok(res) => Ok(Some(res["confirmations"].as_u64().unwrap_or(0))),
+            Ok(res) => match res["confirmations"].as_u64() {
+                Some(c) if c > 0 => Ok(Some(c)),
+                // with a TX index, a TX in a block that a reorg took out is still found
+                _ if res["blockhash"].is_string() => {
+                    let entry = self.call("getmempoolentry", json!([txid.to_string()]));
+                    match entry {
+                        Ok(_) => Ok(Some(0)),
+                        Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Ok(Some(0)),
+            },
             Err(Error::Rpc(e)) if e.contains("\"code\":-5,") && !e.contains("being indexed") => {
                 match loaded {
                     Some(false) => Err(Error::Rpc("the mempool is still loading".to_string())),
