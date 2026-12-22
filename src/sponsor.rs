@@ -252,15 +252,14 @@ impl Entry {
             topup_txid: None,
         };
         if self.quote.topup.is_some() {
-            report.topup_txid = match &self.state {
+            // sent on its own, our children leave it out
+            let sent = self.topup_sent.as_ref().map(|(tx, _)| tx.compute_txid());
+            report.topup_txid = sent.or(match &self.state {
                 TransferState::Submitted { child_txid, .. } => Some(*child_txid),
                 TransferState::Confirmed { child_txid, .. }
-                | TransferState::Settled { child_txid, .. } => child_txid.or_else(|| {
-                    let sent = self.topup_sent.as_ref();
-                    sent.map(|(tx, _)| tx.compute_txid())
-                }),
+                | TransferState::Settled { child_txid, .. } => *child_txid,
                 _ => None,
-            };
+            });
         }
         report.state = match &self.state {
             TransferState::Quoted => self.progress.name(),
@@ -689,13 +688,14 @@ impl Sponsor {
     }
 
     /// Send the top-up on its own once somebody else's child got the parent mined without it, and
-    /// again if the node dropped it.
+    /// again if the node dropped it. Once sent, it is followed until it confirms whatever happens to
+    /// the parent, e.g. a reorg, and our children leave it out.
     fn send_topup(&mut self, id: &str) -> Result<(), Error> {
         let entry = &self.quotes[id];
         let Some(topup) = entry.quote.topup.as_ref().map(Topup::output) else {
             return Ok(());
         };
-        if !matches!(
+        let without_ours = matches!(
             entry.state,
             TransferState::Confirmed {
                 child_txid: None,
@@ -704,12 +704,10 @@ impl Sponsor {
                 child_txid: None,
                 ..
             }
-        ) {
-            return Ok(());
-        }
+        );
         match entry.topup_sent.clone() {
-            None => {}
-            Some((_, None)) => return Ok(()),
+            None if without_ours => {}
+            None | Some((_, None)) => return Ok(()),
             Some((tx, Some(coin))) => {
                 match self.bitcoind_rpc.tx_confirmations(&tx.compute_txid())? {
                     Some(0) => {}
@@ -791,10 +789,17 @@ impl Sponsor {
                 if now() > self.quotes[id].submit_by {
                     return Ok(Some(TransferState::Expired));
                 }
+                // a parent in the mempool without a child, e.g. back from a reorg, spends its
+                // inputs there: they are only missing from the chain
+                let parent_txid = parent.compute_txid();
+                let in_mempool = self.bitcoind_rpc.tx_confirmations(&parent_txid)? == Some(0);
                 let inputs = parent
                     .input
                     .iter()
-                    .map(|i| self.bitcoind_rpc.get_tx_out(&i.previous_output))
+                    .map(|i| match in_mempool {
+                        true => self.bitcoind_rpc.get_tx_out_in_chain(&i.previous_output),
+                        false => self.bitcoind_rpc.get_tx_out(&i.previous_output),
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let received = fee_wallet::received(&transfer);
                 match check_parent(
@@ -827,16 +832,33 @@ impl Sponsor {
                 parent_txid,
                 child_txid,
             } => {
+                if let Some(state) = self.reorged(id, parent_txid, child_txid)? {
+                    return Ok(Some(state));
+                }
                 let transfer = self.wallet.transfer(&quote.asset_id, id)?;
+                if transfer.as_ref().is_some_and(fee_wallet::is_failed) {
+                    // it can't settle any more (see the README), so our coin goes back
+                    if let Some(package) = self.quotes[id].package.clone() {
+                        self.update(id, |e| e.package = None)?;
+                        self.pool.release(&package.coin);
+                    }
+                    return Ok(None);
+                }
                 if !transfer.is_some_and(|t| fee_wallet::is_settled(&t)) {
                     return Ok(None);
                 }
+                let coin = self.quotes[id].package.as_ref().map(|p| p.coin);
                 self.update(id, |e| {
+                    e.package = None;
                     e.set_state(TransferState::Settled {
                         parent_txid,
                         child_txid,
                     });
                 })?;
+                // spent by our child, which is now settled
+                if let Some(coin) = coin {
+                    self.pool.release(&coin);
+                }
                 Ok(None)
             }
             TransferState::Failed
@@ -888,15 +910,19 @@ impl Sponsor {
             let child_txid = live.map(|(txid, _)| txid);
             let fee_rate = child_txid.and_then(|txid| package.fee_rate(&txid));
             let coin = package.coin;
+            // ours stays until the transfer settles, in case a reorg takes the parent out again
+            let ours = child_txid.is_some();
             self.update(id, |e| {
-                e.package = None;
+                if !ours {
+                    e.package = None;
+                }
                 e.fee_rate = fee_rate;
                 e.set_state(TransferState::Confirmed {
                     parent_txid,
                     child_txid,
                 });
             })?;
-            if child_txid.is_none() {
+            if !ours {
                 // somebody else's child paid, so ours can't confirm any more
                 self.pool.release(&coin);
             }
@@ -939,8 +965,8 @@ impl Sponsor {
         match (parent, live) {
             // the last raise may not have reached the node
             (_, Some((txid, _))) if txid == last_txid => Ok(submitted(txid)),
-            // paid for by somebody else's child
-            (Some(_), None) => Ok(None),
+            // paid for by somebody else's child, if it has one: after a reorg it may have none
+            (Some(_), None) if self.bitcoind_rpc.has_child_in_mempool(&parent_txid)? => Ok(None),
             _ => {
                 self.bitcoind_rpc
                     .submit_package(&package.parent, &last.tx)?;
@@ -954,12 +980,74 @@ impl Sponsor {
     fn submitted_by_others(&self, parent_txid: Txid) -> Result<Option<TransferState>, Error> {
         Ok(match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
             None => None,
+            // a parent without a child, e.g. back from a reorg, waits for ours
+            Some(0) if !self.bitcoind_rpc.has_child_in_mempool(&parent_txid)? => None,
             Some(0) => Some(TransferState::SubmittedByOthers { parent_txid }),
             Some(_) => Some(TransferState::Confirmed {
                 parent_txid,
                 child_txid: None,
             }),
         })
+    }
+
+    /// Where a confirmed transfer goes if a reorg took its parent out of the chain: back to
+    /// `submitted` if the parent is in the mempool again or our package can be submitted again,
+    /// to `unpaid` if a TX that spends one of its inputs confirmed instead, and otherwise back to
+    /// waiting for the parent, as if it had just been released, or `expired` once that is too late.
+    /// `None` while it is still confirmed.
+    fn reorged(
+        &mut self,
+        id: &str,
+        parent_txid: Txid,
+        child_txid: Option<Txid>,
+    ) -> Result<Option<TransferState>, Error> {
+        let package = self.quotes[id].package.clone();
+        match self.bitcoind_rpc.tx_confirmations(&parent_txid)? {
+            Some(1..) => Ok(None),
+            Some(0) => Ok(Some(match (child_txid, &package) {
+                // we follow it again, and raise the fee if needed
+                (Some(child_txid), Some(_)) => TransferState::Submitted {
+                    parent_txid,
+                    child_txid,
+                },
+                _ => TransferState::SubmittedByOthers { parent_txid },
+            })),
+            None => {
+                let parent = match &package {
+                    Some(package) => Some(package.parent.clone()),
+                    None => self.wallet.released_parent(id)?,
+                };
+                let spent = match &parent {
+                    Some(parent) => self.bitcoind_rpc.double_spent_input(parent)?,
+                    None => None,
+                };
+                // too late to submit it again: the others may have failed the transfer, as when nodes
+                // drop a package (see `follow`)
+                // Our child's coin stays reserved: an old copy of the package may still confirm.
+                if spent.is_none() && now() > self.quotes[id].submit_by {
+                    self.update(id, |e| {
+                        e.package = None;
+                        e.progress = Progress::Dropped;
+                    })?;
+                    return Ok(Some(TransferState::Expired));
+                }
+                match (spent, package) {
+                    (Some(input), Some(package)) => {
+                        // our child can't confirm any more
+                        self.update(id, |e| e.package = None)?;
+                        self.pool.release(&package.coin);
+                        Ok(Some(double_spent(input)))
+                    }
+                    (Some(input), None) => Ok(Some(double_spent(input))),
+                    // we submit ours again, and keep its coin: an old copy may still confirm
+                    (None, Some(package)) => Ok(Some(TransferState::Submitted {
+                        parent_txid,
+                        child_txid: package.children.last().expect("funded").tx.compute_txid(),
+                    })),
+                    (None, None) => Ok(Some(TransferState::Quoted)),
+                }
+            }
+        }
     }
 
     /// Whether our wallet has failed the transfer.
@@ -1011,7 +1099,13 @@ impl Sponsor {
     /// Submit the package of `id` with a new child paying `fee_rate`, which replaces the last one.
     fn submit_child(&mut self, id: &str, fee_rate: u64) -> Result<Txid, Error> {
         let entry = &self.quotes[id];
-        let topup = entry.quote.topup.as_ref().map(Topup::output);
+        // unless it was sent on its own already, e.g. before a reorg
+        let topup = entry
+            .quote
+            .topup
+            .as_ref()
+            .filter(|_| entry.topup_sent.is_none());
+        let topup = topup.map(Topup::output);
         let package = entry.package.as_ref().expect("funded");
         let parent = package.parent.clone();
         let fee = package_sats(fee_rate, parent.vsize() as u64, topup.is_some());

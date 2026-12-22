@@ -1541,6 +1541,112 @@ fn coin_of(state: &TransferState, parent: Txid) -> OutPoint {
     coin.unwrap().previous_output
 }
 
+/// Take the last block out of the chain, as a reorg does. Its TXs go back to the mempool, if the
+/// node takes them.
+fn invalidate_tip() {
+    let tip = node().call("getbestblockhash", json!([])).unwrap();
+    node().call("invalidateblock", json!([tip])).unwrap();
+}
+
+/// Run until the parent confirms, and stop before the transfer can settle.
+fn run_until_confirmed(w: &mut World, quote: &Quote) -> TransferState {
+    run_until(w, quote, |s| matches!(s, TransferState::Submitted { .. }));
+    mine(1);
+    let state = run_until(w, quote, |s| {
+        *s != TransferState::Quoted && !matches!(s, TransferState::Submitted { .. })
+    });
+    assert!(
+        matches!(state, TransferState::Confirmed { .. }),
+        "{state:?}"
+    );
+    state
+}
+
+#[test]
+fn reorg_takes_a_confirmed_transfer_back_to_submitted() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, txid) = w.sponsored_send();
+    run_until_confirmed(&mut w, &quote);
+
+    invalidate_tip();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    assert!(in_mempool(&txid) && in_mempool(&child_of(&state)));
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!((report.state, report.confirmations), ("submitted", Some(0)));
+
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert!(
+        matches!(state, TransferState::Settled { parent_txid, child_txid: Some(_) } if parent_txid == txid)
+    );
+    // the coin of our child isn't held any more: the other two and its change are free
+    assert_eq!(w.drain_pool().len(), 3);
+}
+
+#[test]
+fn reorg_with_a_conflict_makes_a_confirmed_transfer_unpaid() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, conflict) = w.sponsored_send_with_conflict();
+    run_until_confirmed(&mut w, &quote);
+
+    // the other branch has a TX that spends the parent's input
+    invalidate_tip();
+    mine_tx(&conflict);
+    let state = run_until(&mut w, &quote, |s| {
+        !matches!(
+            s,
+            TransferState::Confirmed { .. } | TransferState::Submitted { .. }
+        )
+    });
+    assert!(matches!(state, TransferState::Unpaid(_)), "{state:?}");
+    assert_eq!(w.sponsor.report(&quote.quote_id).unwrap().state, "unpaid");
+    // our child's coin is free again, besides the conflict's output to the pool
+    assert_eq!(w.drain_pool().len(), 4);
+}
+
+#[test]
+fn reorg_past_the_deadline_expires_a_confirmed_transfer() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // once the flag is set, the node doesn't know any TX: the package didn't come back
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    let sponsor_node = node_behind(move |request, reply| {
+        if request.contains("getrawtransaction") && flag.load(Ordering::SeqCst) {
+            return Some(r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#.to_string());
+        }
+        Some(reply)
+    });
+    let mut w = world_with_times(sponsor_node, 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, txid) = w.sponsored_send();
+    let coin = coin_of(&run_until_confirmed(&mut w, &quote), txid);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+
+    invalidate_tip();
+    dropped.store(true, Ordering::SeqCst);
+    let state = run_until(&mut w, &quote, |s| {
+        !matches!(s, TransferState::Confirmed { .. })
+    });
+    assert_eq!(state, TransferState::Expired);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("dropped, and too late to submit again")
+    );
+    // our package may still confirm on the other branch
+    assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+}
+
 #[test]
 fn refused_package_holds_no_coin() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());

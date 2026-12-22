@@ -60,9 +60,19 @@ impl BitcoindRpc {
 
     /// The output if it is unspent, counting the mempool.
     pub fn get_tx_out(&self, outpoint: &OutPoint) -> Result<Option<TxOutInfo>, Error> {
+        self.tx_out(outpoint, true)
+    }
+
+    /// Like `get_tx_out`, but as if the mempool were empty: an output a TX in the mempool spends
+    /// is still there.
+    pub fn get_tx_out_in_chain(&self, outpoint: &OutPoint) -> Result<Option<TxOutInfo>, Error> {
+        self.tx_out(outpoint, false)
+    }
+
+    fn tx_out(&self, outpoint: &OutPoint, mempool: bool) -> Result<Option<TxOutInfo>, Error> {
         let res = self.call(
             "gettxout",
-            json!([outpoint.txid.to_string(), outpoint.vout, true]),
+            json!([outpoint.txid.to_string(), outpoint.vout, mempool]),
         )?;
         if res.is_null() {
             return Ok(None);
@@ -71,6 +81,15 @@ impl BitcoindRpc {
             value: btc_to_amount(&res["value"])?,
             confirmations: res["confirmations"].as_u64().unwrap_or(0),
         }))
+    }
+
+    /// Whether a TX in the mempool spends an output of `txid`, which is in the mempool too.
+    pub fn has_child_in_mempool(&self, txid: &Txid) -> Result<bool, Error> {
+        match self.call("getmempoolentry", json!([txid.to_string()])) {
+            Ok(entry) => Ok(entry["descendantcount"].as_u64().unwrap_or(1) > 1),
+            Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The first input of `tx` that another TX has spent in a block, so that `tx` can't confirm any
