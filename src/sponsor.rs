@@ -84,7 +84,7 @@ impl TransferState {
 
 /// How far a payment is while its transfer is `Quoted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Progress {
+pub(crate) enum Progress {
     /// no payment yet
     Quoted,
     /// the consignment has recent history: rgb-lib accepts it once that has enough confirmations
@@ -112,27 +112,39 @@ pub struct Report {
     pub reason: Option<String>,
 }
 
-struct Entry {
-    quote: Quote,
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub quote: Quote,
     /// UNIX timestamp in seconds. Never submit later
-    submit_by: u64,
-    state: TransferState,
+    pub submit_by: u64,
+    pub state: TransferState,
     /// UNIX timestamp in seconds, once the state is final
-    finished_at: Option<u64>,
-    progress: Progress,
+    pub finished_at: Option<u64>,
+    pub progress: Progress,
     /// the parent, once we know of it
-    txid: Option<Txid>,
+    pub txid: Option<Txid>,
     /// sat/vB the confirmed child paid
-    fee_rate: Option<u64>,
+    pub fee_rate: Option<u64>,
     /// confirmations of the parent
-    confirmations: u64,
+    pub confirmations: u64,
     /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
     /// lost
-    package: Option<Package>,
+    pub package: Option<Package>,
 }
 
 impl Entry {
-    fn report(&self) -> Report {
+    fn set_state(&mut self, state: TransferState) {
+        self.finished_at = state.is_final().then(now);
+        if let TransferState::Submitted { parent_txid, .. }
+        | TransferState::Confirmed { parent_txid, .. }
+        | TransferState::Settled { parent_txid, .. } = &state
+        {
+            self.txid = Some(*parent_txid);
+        }
+        self.state = state;
+    }
+
+    pub fn report(&self) -> Report {
         let mut report = Report {
             state: "",
             txid: self.txid,
@@ -182,12 +194,13 @@ impl Entry {
     }
 }
 
-struct Package {
-    parent: Transaction,
+#[derive(Clone)]
+pub(crate) struct Package {
+    pub parent: Transaction,
     /// stays reserved, so that no other child spends it meanwhile
-    coin: Coin,
+    pub coin: Coin,
     /// each pays a higher fee than the one before and replaces it
-    children: Vec<Child>,
+    pub children: Vec<Child>,
 }
 
 impl Package {
@@ -204,10 +217,11 @@ impl Package {
     }
 }
 
-struct Child {
-    tx: Transaction,
+#[derive(Clone)]
+pub(crate) struct Child {
+    pub tx: Transaction,
     /// sat/vB it pays for the package
-    fee_rate: u64,
+    pub fee_rate: u64,
 }
 
 pub struct Sponsor {
@@ -224,7 +238,7 @@ pub struct Sponsor {
     /// the Fee Sponsor's own Bitcoin Core node: looks up coins and inputs, submits packages and
     /// follows their confirmations
     bitcoind_rpc: BitcoindRpc,
-    /// every quote issued and where its transfer is, by quote ID. In memory only for now
+    /// the open transfers and the recently finished ones, by quote ID. Change them with `update`
     quotes: HashMap<String, Entry>,
 }
 
@@ -248,6 +262,15 @@ impl Sponsor {
         }
     }
 
+    /// Change a transfer. Every change goes through here, so that it can be saved before it takes
+    /// effect. Not at all if that fails.
+    fn update(&mut self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<(), Error> {
+        let mut entry = self.quotes[id].clone();
+        change(&mut entry);
+        self.quotes.insert(id.to_string(), entry);
+        Ok(())
+    }
+
     pub fn wallet(&mut self) -> &mut FeeWallet {
         &mut self.wallet
     }
@@ -265,8 +288,8 @@ impl Sponsor {
     /// Split a large coin of the pool if it runs out of coins, to be called now and then: it reads
     /// the node's whole UTXO set.
     pub fn refill_pool(&mut self) -> Result<Option<Txid>, Error> {
-        self.pool
-            .refill(&self.bitcoind_rpc, self.pricing.paid_fee_rate())
+        let fee_rate = self.pricing.paid_fee_rate();
+        self.pool.refill(&self.bitcoind_rpc, fee_rate)
     }
 
     /// Refuse a quote that we would never give.
@@ -339,20 +362,18 @@ impl Sponsor {
             max_vsize: parent_vsize,
             expires_at,
         };
-        self.quotes.insert(
-            quote.quote_id.clone(),
-            Entry {
-                quote: quote.clone(),
-                submit_by: quoted_at + self.submit_window_secs,
-                state: TransferState::Quoted,
-                finished_at: None,
-                progress: Progress::Quoted,
-                txid: None,
-                fee_rate: None,
-                confirmations: 0,
-                package: None,
-            },
-        );
+        let entry = Entry {
+            quote: quote.clone(),
+            submit_by: quoted_at + self.submit_window_secs,
+            state: TransferState::Quoted,
+            finished_at: None,
+            progress: Progress::Quoted,
+            txid: None,
+            fee_rate: None,
+            confirmations: 0,
+            package: None,
+        };
+        self.quotes.insert(quote.quote_id.clone(), entry);
         Ok(quote)
     }
 
@@ -382,12 +403,11 @@ impl Sponsor {
         let mut errors = self.wallet.refresh()?;
         let ids: Vec<String> = self.quotes.keys().cloned().collect();
         for id in ids {
-            let advanced = self.advance(&id).map(|state| {
-                if let Some(state) = state {
-                    let entry = self.quotes.get_mut(&id).expect("listed");
-                    entry.finished_at = state.is_final().then(now);
-                    entry.state = state;
+            let advanced = self.advance(&id).and_then(|state| match state {
+                Some(state) if state != self.quotes[&id].state => {
+                    self.update(&id, |e| e.set_state(state))
                 }
+                _ => Ok(()),
             });
             let counted = self.count_confirmations(&id);
             if let Err(e) = advanced.and(counted) {
@@ -401,7 +421,10 @@ impl Sponsor {
     fn count_confirmations(&mut self, id: &str) -> Result<(), Error> {
         if let TransferState::Confirmed { parent_txid, .. } = self.quotes[id].state {
             let confirmations = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
-            self.quotes.get_mut(id).expect("listed").confirmations = confirmations.unwrap_or(0);
+            let confirmations = confirmations.unwrap_or(0);
+            if confirmations != self.quotes[id].confirmations {
+                self.update(id, |e| e.confirmations = confirmations)?;
+            }
         }
         Ok(())
     }
@@ -417,14 +440,17 @@ impl Sponsor {
                 let Some(transfer) = self.wallet.transfer(&quote.asset_id, id)? else {
                     return Ok(None);
                 };
-                let entry = self.quotes.get_mut(id).expect("listed");
-                entry.txid = fee_wallet::received(&transfer).txid.or(entry.txid);
-                entry.progress = match transfer.status {
+                let entry = &self.quotes[id];
+                let txid = fee_wallet::received(&transfer).txid.or(entry.txid);
+                let progress = match transfer.status {
                     TransferStatus::WaitingSafeHeight => Progress::Received,
                     TransferStatus::WaitingBroadcast => Progress::Acked,
                     TransferStatus::WaitingConfirmations => Progress::Released,
                     _ => entry.progress,
                 };
+                if (txid, progress) != (entry.txid, entry.progress) {
+                    self.update(id, |e| (e.txid, e.progress) = (txid, progress))?;
+                }
                 if fee_wallet::is_failed(&transfer) {
                     return Ok(Some(TransferState::Failed));
                 }
@@ -490,14 +516,17 @@ impl Sponsor {
                 parent_txid,
                 child_txid,
             } => {
-                let settled = self
-                    .wallet
-                    .transfer(&quote.asset_id, id)?
-                    .is_some_and(|t| fee_wallet::is_settled(&t));
-                Ok(settled.then_some(TransferState::Settled {
-                    parent_txid,
-                    child_txid,
-                }))
+                let transfer = self.wallet.transfer(&quote.asset_id, id)?;
+                if !transfer.is_some_and(|t| fee_wallet::is_settled(&t)) {
+                    return Ok(None);
+                }
+                self.update(id, |e| {
+                    e.set_state(TransferState::Settled {
+                        parent_txid,
+                        child_txid,
+                    });
+                })?;
+                Ok(None)
             }
             TransferState::Failed
             | TransferState::Expired
@@ -519,8 +548,8 @@ impl Sponsor {
             }));
         }
         let coin = package.coin;
+        self.update(id, |e| e.package = None)?;
         self.pool.release(&coin);
-        self.quotes.get_mut(id).expect("listed").package = None;
         Ok(None)
     }
 
@@ -548,24 +577,29 @@ impl Sponsor {
             let child_txid = live.map(|(txid, _)| txid);
             let fee_rate = child_txid.and_then(|txid| package.fee_rate(&txid));
             let coin = package.coin;
+            self.update(id, |e| {
+                e.package = None;
+                e.fee_rate = fee_rate;
+                e.set_state(TransferState::Confirmed {
+                    parent_txid,
+                    child_txid,
+                });
+            })?;
             if child_txid.is_none() {
                 // somebody else's child paid, so ours can't confirm any more
                 self.pool.release(&coin);
             }
-            let entry = self.quotes.get_mut(id).expect("listed");
-            entry.package = None;
-            entry.fee_rate = fee_rate;
-            return Ok(Some(TransferState::Confirmed {
-                parent_txid,
-                child_txid,
-            }));
+            return Ok(None);
         }
         if parent.is_none() {
             if let Some(input) = self.bitcoind_rpc.double_spent_input(&package.parent)? {
                 let coin = package.coin;
+                self.update(id, |e| {
+                    e.package = None;
+                    e.set_state(double_spent(input));
+                })?;
                 self.pool.release(&coin);
-                self.quotes.get_mut(id).expect("listed").package = None;
-                return Ok(Some(double_spent(input)));
+                return Ok(None);
             }
             // too late to submit it again
             if now() > entry.submit_by {
@@ -615,11 +649,15 @@ impl Sponsor {
         let coin = self
             .pool
             .take(&self.bitcoind_rpc, self.coin_value(vsize), wanted)?;
-        self.quotes.get_mut(id).expect("listed").package = Some(Package {
+        let package = Package {
             parent: parent.clone(),
             coin,
             children: vec![],
-        });
+        };
+        if let Err(e) = self.update(id, |entry| entry.package = Some(package)) {
+            self.pool.release(&coin);
+            return Err(e);
+        }
         // on an error, the next pass finds out whether the node took the package
         match self.submit_child(id, self.pricing.paid_fee_rate()) {
             Ok(child_txid) => Ok(TransferState::Submitted {
@@ -634,22 +672,21 @@ impl Sponsor {
 
     /// Submit the package of `id` with a new child paying `fee_rate`, which replaces the last one.
     fn submit_child(&mut self, id: &str, fee_rate: u64) -> Result<Txid, Error> {
-        let entry = self.quotes.get_mut(id).expect("listed");
-        let package = entry.package.as_mut().expect("funded");
-        let fee = package_sats(fee_rate, package.parent.vsize() as u64);
-        let tx = build_child(
-            &package.parent,
-            &package.coin,
-            &self.pool,
-            Amount::from_sat(fee),
-        )?;
+        let package = self.quotes[id].package.as_ref().expect("funded");
+        let parent = package.parent.clone();
+        let fee = package_sats(fee_rate, parent.vsize() as u64);
+        let tx = build_child(&parent, &package.coin, &self.pool, Amount::from_sat(fee))?;
         let txid = tx.compute_txid();
-        // remembered before submitting, in case the reply is lost
-        package.children.push(Child {
+        let child = Child {
             tx: tx.clone(),
             fee_rate,
-        });
-        self.bitcoind_rpc.submit_package(&package.parent, &tx)?;
+        };
+        // saved before submitting, in case the reply is lost or we stop
+        self.update(id, |e| {
+            let package = e.package.as_mut().expect("funded");
+            package.children.push(child);
+        })?;
+        self.bitcoind_rpc.submit_package(&parent, &tx)?;
         Ok(txid)
     }
 }

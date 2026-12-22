@@ -31,7 +31,7 @@ use rgb_lib::{
         consensus::encode::{deserialize_hex, serialize_hex},
         transaction::Version,
     },
-    keys::{WitnessVersion, generate_keys},
+    keys::{Keys, WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, ReceiveData,
         Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet,
@@ -112,8 +112,36 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// The wallet in `dir`, which is created if needed.
+fn open_wallet(dir: &TempDir, keys: &Keys) -> (Wallet, Online) {
+    let data = WalletData {
+        data_dir: dir.path().to_string_lossy().into_owned(),
+        bitcoin_network: BitcoinNetwork::Regtest,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: vec![AssetSchema::Nia],
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    };
+    let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(keys, None)).unwrap();
+    let online = wallet
+        .go_online(OnlineOptions {
+            indexer_config: IndexerConfig::Electrum {
+                url: ELECTRUM.to_string(),
+            },
+            skip_consistency_check: false,
+            vanilla_sync_lookback: 20,
+            failed_witness_receive_grace_secs: 0,
+            proxy_auth_keys: HashMap::new(),
+            evm_chains: HashMap::new(),
+        })
+        .unwrap();
+    (wallet, online)
+}
+
 struct Party {
-    _dir: TempDir,
+    dir: TempDir,
     wallet: Wallet,
     online: Online,
     /// the proxy it sends through
@@ -125,29 +153,7 @@ impl Party {
     fn funded() -> Self {
         let dir = TempDir::new().unwrap();
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-        let data = WalletData {
-            data_dir: dir.path().to_string_lossy().into_owned(),
-            bitcoin_network: BitcoinNetwork::Regtest,
-            database_type: DatabaseType::Sqlite,
-            max_allocations_per_utxo: 5,
-            supported_schemas: vec![AssetSchema::Nia],
-            allow_reckless_schemas: false,
-            address_reuse_vanilla: false,
-            address_reuse_colored_auto: false,
-        };
-        let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(&keys, None)).unwrap();
-        let online = wallet
-            .go_online(OnlineOptions {
-                indexer_config: IndexerConfig::Electrum {
-                    url: ELECTRUM.to_string(),
-                },
-                skip_consistency_check: false,
-                vanilla_sync_lookback: 20,
-                failed_witness_receive_grace_secs: 0,
-                proxy_auth_keys: HashMap::new(),
-                evm_chains: HashMap::new(),
-            })
-            .unwrap();
+        let (mut wallet, online) = open_wallet(&dir, &keys);
         send_btc(&wallet.get_address().unwrap(), 1.0);
         mine(1);
         // electrs needs a moment to see the block
@@ -158,7 +164,7 @@ impl Party {
         });
         mine(1);
         let mut party = Self {
-            _dir: dir,
+            dir,
             wallet,
             online,
             proxy: PROXY.to_string(),
@@ -256,7 +262,38 @@ struct World {
     bob_invoice: ReceiveData,
     sponsor: Sponsor,
     asset_id: String,
-    _fee_dir: TempDir,
+    /// what starting the Fee Sponsor needs
+    start: Start,
+}
+
+/// The Fee Sponsor's files and settings.
+struct Start {
+    dir: TempDir,
+    contract: String,
+    quote_ttl_secs: u64,
+    submit_window_secs: u64,
+}
+
+impl Start {
+    fn sponsor(&self, asset_id: &str, wallet: (Wallet, Online), node: BitcoindRpc) -> Sponsor {
+        let pool = Pool::from_seed(
+            self.dir.path().to_string_lossy().as_bytes(),
+            Network::Regtest,
+            TARGET,
+        );
+        let mut sponsor = Sponsor::new(
+            PRICING,
+            self.quote_ttl_secs,
+            self.submit_window_secs,
+            FeeWallet::new(wallet.0, wallet.1, vec![PROXY.to_string()]),
+            pool,
+            node,
+        );
+        // onboarding an accepted asset: imports its contract once
+        let wallet = sponsor.wallet();
+        wallet.accept_asset(asset_id, &self.contract).unwrap();
+        sponsor
+    }
 }
 
 fn world() -> World {
@@ -304,42 +341,23 @@ fn world_with_times(
         .unwrap();
 
     let fee_party = Party::funded();
-    let pool = Pool::from_seed(
-        fee_party._dir.path().to_string_lossy().as_bytes(),
-        Network::Regtest,
-        TARGET,
-    );
-    let Party {
-        _dir: fee_dir,
-        wallet,
-        online,
-        ..
-    } = fee_party;
-    let mut sponsor = Sponsor::new(
-        PRICING,
+    let contracts = fee_party.dir.path().to_string_lossy().into_owned();
+    let contract = sender.wallet.export_contract(asset_id.clone(), contracts);
+    let start = Start {
+        dir: fee_party.dir,
+        contract: contract.unwrap(),
         quote_ttl_secs,
         submit_window_secs,
-        FeeWallet::new(wallet, online, vec![PROXY.to_string()]),
-        pool,
-        sponsor_node,
-    );
-    // onboarding an accepted asset: import its contract once
-    let contracts = TempDir::new().unwrap();
-    let contract = sender
-        .wallet
-        .export_contract(
-            asset_id.clone(),
-            contracts.path().to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    sponsor.wallet().accept_asset(&asset_id, &contract).unwrap();
+    };
+    let wallet = (fee_party.wallet, fee_party.online);
+    let sponsor = start.sponsor(&asset_id, wallet, sponsor_node);
     World {
         sender,
         bob,
         bob_invoice,
         sponsor,
         asset_id,
-        _fee_dir: fee_dir,
+        start,
     }
 }
 
@@ -1545,7 +1563,7 @@ fn sponsored_send_over_the_api_settles() {
         bob_invoice,
         sponsor,
         asset_id,
-        _fee_dir,
+        start: _start,
     } = world();
     let api = Api::serve(sponsor, 1);
     assert_eq!(
