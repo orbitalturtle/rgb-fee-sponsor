@@ -126,18 +126,26 @@ that spends one of its outputs and pays for both:
    sats, or the rest of the inputs if that is too little for a change output.
    Whoever pays the fee collects those sats with the child.
 2. Once the signed TX is released, the Fee Sponsor builds and signs the child.
-   It spends the P2A output and a coin of the Fee Sponsor's, and pays any top-up.
+   It spends the P2A output and a confirmed coin of the Fee Sponsor's, and pays
+   any top-up.
 3. The Fee Sponsor submits both TXs together, as a package. The fee rate is set at
    this point, not when quoting.
 
 The limits come from the relay rules for version 3 (TRUC) transactions:
 - the sender's TX is at most 10,000 vB, and all its inputs are confirmed:
   otherwise it couldn't be relayed together with its child
-- the child is version 3 too and at most 1,000 vB. Each TX can have only one
-  unconfirmed child, so a new one replaces the last
+- the child is version 3 too and at most 1,000 vB, and spends no other
+  unconfirmed output: a version 3 TX can have only one unconfirmed ancestor,
+  and that is already the sender's TX. Nodes refuse a package whose child
+  spends an unconfirmed coin
+- each TX can have only one unconfirmed child. A new one replaces the last only
+  if it pays both a higher fee rate and a higher total fee. So a large child of
+  somebody else's can keep out a smaller one at a much higher fee rate, and the
+  Fee Sponsor may have to outbid it on total fee
 - nodes only take the sender's TX together with a child, since it pays no fee
 
-Anyone with the released TX can build such a child, e.g. a recipient with bitcoin.
+Anyone with the released TX can build such a child, e.g. a recipient with
+bitcoin, under the same rules.
 If the Fee Sponsor goes offline after the release, the transfer waits for it to
 come back, or for anyone with bitcoin to submit the TX with their own child
 before the broadcast deadline.
@@ -150,11 +158,13 @@ The protocol requires:
   is in the mempool. The package can leave the mempool, and until the TX
   confirms the sender must still be able to cancel the transfer (see [After the
   release](#after-the-release))
-- Bitcoin Core 29 or later on the node that the Fee Sponsor submits to, for an
-  output of 0 sats (ephemeral dust). Nodes relay such packages to each other
-  only from Bitcoin Core 28 on, and only one parent with one child at a time
-  (1P1C). So the package reaches miners only through recent nodes, and the Fee
-  Sponsor may need several nodes or direct access to miners
+- Bitcoin Core 29 or later on every node on the way to a miner, for a P2A of 0
+  sats (ephemeral dust). Core 28 refuses a package with a 0 sat output as
+  `dust`, and by default takes a P2A only from 240 sats: it is enough only if
+  the P2A holds at least that. Nodes relay packages to each other only from Core
+  28 on, and only one parent with one child at a time (1P1C). So the package
+  reaches miners only through recent nodes, and the Fee Sponsor may need several
+  nodes or direct access to miners
 
 ### Top-up
 
@@ -248,17 +258,29 @@ be out there: see [After the release](#after-the-release).
 
 The sender:
 1. builds the transfer without signing or saving it (a dry run) to find its
-   size. It should include a payment of the fee asset to a placeholder recipient
-   of the Fee Sponsor's `invoice_type`, since that can add an input, or an
-   output with a witness invoice. `vsize` must be an upper limit for the signed
-   TX: for P2WPKH and P2TR key path inputs, the unsigned size plus 1, plus 28
-   per input
+   size. It should include a payment of the fee asset to a placeholder
+   recipient, since that can add an input, or an output with a witness invoice.
+   The payment should be at least the fee it will be quoted, so that the dry run
+   picks every input the real transfer needs: e.g. the asset's `max_fee_amount`
+   from [`asset.list`](#assetlist), plus the cost of any top-up it will ask for.
+   rgb-lib needs a real invoice there even in a dry run: a made-up recipient ID
+   fails with `InvoiceNotReserved`, and a missing transport endpoint with
+   `InvalidTransportEndpoints`. The wallet should use a witness invoice of its
+   own, which gives an upper limit for either `invoice_type`. A blinded one
+   would lock its UTXO, which rgb-lib then won't spend, so the dry run could
+   pick other inputs than the real transfer. Creating the invoice leaves a
+   pending receive in the wallet, so it should fail that invoice after the dry
+   run. `vsize` must be an upper limit for the signed TX: for P2WPKH and P2TR
+   key path inputs, the unsigned size plus 1, plus 28 per input
 2. can estimate the fee with [`asset.list`](#assetlist), then calls
    [`quote.create`](#quotecreate) with a [proof of work](#proof-of-work), and
    with a [top-up](#top-ups) if it needs one, which is then required
-3. checks that the invoice matches the quote: same recipient ID as `quote_id`,
+3. checks the quote against its request: the same `asset_id` and
+   `topup_sats`, and a `max_vsize` of at least the `vsize` it sent. A Fee
+   Sponsor that ignores the top-up would otherwise pass unnoticed. Then it
+   checks that the invoice matches the quote: same recipient ID as `quote_id`,
    same asset, amount and expiration, and of `invoice_type`. It must not pay an
-   invoice that differs
+   invoice or use a quote that differs
 4. shows the user the fee and when the quote expires, and asks for approval. If
    the fee includes a top-up, it must say so and show roughly what the top-up
    costs (see [Top-ups](#top-ups)). It should say that once the recipient has
@@ -268,8 +290,9 @@ The sender:
 5. builds the transfer again, with the Fee Sponsor as an extra recipient. If the
    TX is now larger than `max_vsize` (e.g. the fee needed one more input), it
    cancels the quote and asks for a new one
-6. sends it as usual, through a sender proxy whose `retention_grace_secs` is at
-   least the Fee Sponsor's `min_retention_grace_secs`. The operation must expire
+6. sends it as usual, through a sender proxy whose `retention_grace_secs` is
+   between the Fee Sponsor's `min_retention_grace_secs` and
+   `max_retention_grace_secs`. The operation must expire
    before the quote, allowing for the clock skew between the wallet and the Fee
    Sponsor's `current_time` (see [Expiration](#expiration))
 7. can call [`transfer.notify`](#transfernotify), then
@@ -304,9 +327,13 @@ that from within the wallet. The wallet:
 To decide whether it needs a top-up, the wallet takes the dry run of the current
 transfer and checks whether the sats left could fund another witness payment of
 the same asset:
-- the sats left are those on UTXOs that hold the asset being sent, the change of
-  the current transfer included, and on UTXOs with no allocations. Sats on UTXOs
-  that hold other assets don't count: rgb-lib can't use them for this asset
+- the sats left are those on one UTXO of the asset being sent, the one with the
+  least of it once the current transfer is done (its change UTXO is one of the
+  candidates), plus those on UTXOs with no allocations. rgb-lib picks the UTXO
+  with the least of the asset first and stops once the amount is covered, so
+  sats on the other UTXOs of that asset may not be used. UTXOs with an open
+  blinded invoice don't count, since rgb-lib skips them, nor do UTXOs that hold
+  other assets
 - the next payment needs the dust limit for the recipient's output and for the
   change, and for the Fee Sponsor's output too if `invoice_type` is `witness`.
   With P2TR outputs that is 660 sats, or 990 with a witness invoice from the Fee
@@ -348,7 +375,14 @@ the TX itself.
 If the Fee Sponsor goes offline after the release, e.g. its state stays
 `released`, the transfer waits for it, or for anyone with bitcoin to submit the
 TX with their own child before the broadcast deadline. A sender with enough sats
-can do that itself.
+can do that itself, but only before the first expiration of its recipients'
+invoices, the Fee Sponsor's `expires_at` included: a recipient that doesn't
+have the TX may have failed the transfer by then. The proxy protocol requires
+this, and rgb-lib checks it. With a one hour quote, that is more than 23 hours
+before the broadcast deadline. The same applies if it submits the TX before the
+release. In practice the sender can rarely step in, since the Fee Sponsor's
+quote expires soon after the release; the recipients can, until the broadcast
+deadline.
 
 ### Recipient
 
@@ -367,7 +401,18 @@ The Fee Sponsor:
 - uses a new invoice for each quote
 - NACKs a payment that is below `fee_amount`, of another asset or invalid, and a
   transfer whose sender proxy has a `retention_grace_secs` below its
-  `min_retention_grace_secs`
+  `min_retention_grace_secs` or above its `max_retention_grace_secs`. Without
+  the maximum, a sender could pick a proxy with a grace of years: if the TX is
+  never released, the Fee Sponsor's wallet can't fail the transfer
+  (`CannotFailBatchTransfer`) and the UTXO slot stays taken, so one such payment
+  per slot stops the Fee Sponsor
+- accepts no more payments than it has free confirmed coins to fund. Quotes
+  reserve no coins, so several could be paid, ACKed and released while only one
+  of them can be funded, leaving the other senders' assets locked. It counts
+  every accepted transfer that hasn't ended against its coins, counting
+  transfers that share an input once, since only one of them can confirm. Above
+  that it refuses before the release: at `quote.create` with `-1100`, or with a
+  NACK. It still reserves no coin until the release
 - reserves no coin and submits nothing before the signed TX is released, and
   then only if:
     - it is the TX of the transfer it accepted
@@ -510,6 +555,7 @@ answered with `-32600`.
     "max_pow_difficulty": "24",
     "quote_ttl_secs": "3600",
     "min_retention_grace_secs": "86400",
+    "max_retention_grace_secs": "172800",
     "status_retention_secs": "604800",
     "settle_confirmations": "1",
     "invoice_type": "blinded"
@@ -533,12 +579,13 @@ Result:
   so this can't be too short: wallets using rgb-lib need at least 15 minutes
 - `min_retention_grace_secs`: the Fee Sponsor NACKs a transfer whose sender proxy
   has a shorter `retention_grace_secs`
+- `max_retention_grace_secs`: and one whose sender proxy has a longer one
 - `status_retention_secs`: how long [`transfer.status`](#transferstatus) still
   answers after a final state
 - `settle_confirmations`: the confirmations after which a transfer is
   `settled`. It means nothing to the sender, whose wallet decides on its own
 - `invoice_type`: `blinded` or `witness`, the kind of invoice its quotes use.
-  The sender's dry run needs a placeholder of the same kind (see
+  The sender's dry run uses a witness placeholder for either (see
   [Sender](#sender))
 
 ### asset.list
@@ -918,15 +965,15 @@ needs more changes to rgb-lib.
 
 A later version can add a pre-signed child. The Fee Sponsor would sign a child
 once it has accepted the payment and hand it to the sender, who could then
-submit the TX without the Fee Sponsor. The TXID of the sender's TX is in the consignment, so
-the child can be signed before the release. It was left out of this version
-because it only helps if an honest Fee Sponsor goes offline after its ACK and
-before it submits the TX, and only if the sender was online to fetch the child.
-In exchange, the Fee Sponsor would have to reserve a coin before the release.
-Anyone could then lock its coins almost for free: pay a quote with themselves
-as the other recipient, never ACK, and repeat with the same inputs. Without it,
-the coin is reserved only once the TX is released, and the sender can post
-everything and leave.
+submit the TX without the Fee Sponsor. The TXID of the sender's TX is in the
+consignment, so the child can be signed before the release. It was left out of
+this version because it only helps if an honest Fee Sponsor goes offline after
+its ACK and before it submits the TX, and only if the sender was online to fetch
+the child. In exchange, the Fee Sponsor would have to reserve a coin before the
+release. Anyone could then lock its coins almost for free: pay a quote with
+themselves as the other recipient, never ACK, and repeat with the same inputs.
+Without it, the coin is reserved only once the TX is released, and the sender
+can post everything and leave.
 
 [JSON-RPC 2.0]: https://www.jsonrpc.org/specification
 [RGB proxy protocol]: https://github.com/RGB-Tools/rgb-http-json-rpc
