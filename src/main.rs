@@ -17,6 +17,7 @@ use rgb_fee_sponsor::{
     SUBMIT_WINDOW_SECS, Service, Sponsor, Topup, api, coin_value,
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
+    pow::POW_WINDOW_SECS,
     pricing::{MIN_PARENT_VSIZE, Pricing},
     rpc::BitcoindRpc,
     service::Config,
@@ -231,9 +232,14 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
     if settings.poll_secs == 0 {
         return Err("poll_secs must be at least 1".into());
     }
-    // a quote paid at the last moment still needs time to be acked, released and submitted
-    if !(1..=MAX_QUOTE_TTL_SECS).contains(&settings.quote_ttl_secs) {
-        return Err(format!("quote_ttl_secs must be between 1 and {MAX_QUOTE_TTL_SECS}").into());
+    // a quote paid at the last moment still needs time to be acked, released and submitted, and it
+    // must outlive a proof of work, or one proof would buy a quote after another. A proof is good
+    // from POW_WINDOW_SECS before its timestamp to POW_WINDOW_SECS after
+    let min_ttl = 2 * POW_WINDOW_SECS;
+    if !(min_ttl..=MAX_QUOTE_TTL_SECS).contains(&settings.quote_ttl_secs) {
+        return Err(
+            format!("quote_ttl_secs must be between {min_ttl} and {MAX_QUOTE_TTL_SECS}").into(),
+        );
     }
     let node = &settings.bitcoind;
     let node = BitcoindRpc::new(&node.url, &node.user, &node.password);
