@@ -21,11 +21,17 @@ case "${1:-}" in
             echo "already running: stop it first" >&2
             exit 1
         fi
-        $COMPOSE up -d
+        # electrs last: it panics if it starts on a chain without blocks
+        $COMPOSE up -d bitcoind proxy
         wait_for bitcoind $BCLI getblockchaininfo
         $BCLI createwallet miner >/dev/null
         $BCLI -rpcwallet=miner -generate 111 >/dev/null
-        wait_for electrs bash -c "exec 3<>/dev/tcp/127.0.0.1/60001"
+        $COMPOSE up -d electrs
+        # a connection alone isn't enough: Docker takes it before electrs listens. Wait until it
+        # has indexed the blocks just mined
+        wait_for electrs bash -c 'exec 3<>/dev/tcp/127.0.0.1/60001 &&
+            echo "{\"id\":0,\"method\":\"blockchain.headers.subscribe\",\"params\":[]}" >&3 &&
+            timeout 2 head -n1 <&3 | grep -q "\"height\":111[,}]"'
         wait_for proxy curl -sf -X POST -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"server.info","params":null}' \
             http://127.0.0.1:3100/json-rpc
