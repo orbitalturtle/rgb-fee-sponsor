@@ -25,6 +25,10 @@ output and a pool UTXO and pays for both.
 | `api` | The JSON-RPC methods of the spec |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
 
+Every node on the way to a miner needs Bitcoin Core 29 or later: Core 28 refuses the 0 sat P2A
+output, and older nodes don't relay packages. The node should have such peers, or reach miners
+directly.
+
 ## Try it on regtest
 
 Needs Rust 1.94 and Docker. The stack uses ports 28443, 60001 and 3100, and the API port 3200.
