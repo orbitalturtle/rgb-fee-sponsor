@@ -446,8 +446,11 @@ impl Sponsor {
     pub fn forget_finished(&mut self, keep_secs: u64) {
         let now = now();
         self.quotes.retain(|_, e| {
-            e.finished_at
-                .is_none_or(|at| now < at.saturating_add(keep_secs))
+            // until the top-up sent on its own confirms, since it holds a coin
+            let holds_coin = matches!(e.topup_sent, Some((_, Some(_))));
+            holds_coin
+                || e.finished_at
+                    .is_none_or(|at| now < at.saturating_add(keep_secs))
         });
     }
 
@@ -695,12 +698,10 @@ impl Sponsor {
         let Some(topup) = entry.quote.topup.as_ref().map(Topup::output) else {
             return Ok(());
         };
+        // and only once our wallet has the fee: it may have refused the payment
         let without_ours = matches!(
             entry.state,
-            TransferState::Confirmed {
-                child_txid: None,
-                ..
-            } | TransferState::Settled {
+            TransferState::Settled {
                 child_txid: None,
                 ..
             }
@@ -720,7 +721,8 @@ impl Sponsor {
                 return Ok(());
             }
         }
-        let fee_rate = self.pricing.fee_rate;
+        // the quote priced it at no more than this
+        let fee_rate = self.pricing.fee_rate.min(self.pricing.max_fee_rate);
         let fee = Amount::from_sat(fee_rate.saturating_mul(TOPUP_TX_VSIZE));
         let min = topup.value + fee + Amount::from_sat(MIN_CHANGE_SATS);
         let coin = self.pool.take(&self.bitcoind_rpc, min, min)?;
