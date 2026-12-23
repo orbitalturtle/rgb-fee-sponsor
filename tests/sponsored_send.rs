@@ -3,8 +3,12 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
     str::FromStr,
     sync::{
         Arc, Mutex,
@@ -31,7 +35,7 @@ use rgb_lib::{
         consensus::encode::{deserialize_hex, serialize_hex},
         transaction::Version,
     },
-    keys::{WitnessVersion, generate_keys},
+    keys::{Keys, WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, ReceiveData,
         Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet,
@@ -112,12 +116,42 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// The wallet in `dir`, which is created if needed.
+fn open_wallet(dir: &TempDir, keys: &Keys) -> (Wallet, Online) {
+    let data = WalletData {
+        data_dir: dir.path().to_string_lossy().into_owned(),
+        bitcoin_network: BitcoinNetwork::Regtest,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: vec![AssetSchema::Nia],
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    };
+    let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(keys, None)).unwrap();
+    let online = wallet
+        .go_online(OnlineOptions {
+            indexer_config: IndexerConfig::Electrum {
+                url: ELECTRUM.to_string(),
+            },
+            skip_consistency_check: false,
+            vanilla_sync_lookback: 20,
+            failed_witness_receive_grace_secs: 0,
+            proxy_auth_keys: HashMap::new(),
+            evm_chains: HashMap::new(),
+        })
+        .unwrap();
+    (wallet, online)
+}
+
 struct Party {
-    _dir: TempDir,
+    dir: TempDir,
     wallet: Wallet,
     online: Online,
     /// the proxy it sends through
     proxy: String,
+    /// how long its recipients have to accept a transfer
+    expiry_secs: u64,
 }
 
 impl Party {
@@ -125,29 +159,7 @@ impl Party {
     fn funded() -> Self {
         let dir = TempDir::new().unwrap();
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-        let data = WalletData {
-            data_dir: dir.path().to_string_lossy().into_owned(),
-            bitcoin_network: BitcoinNetwork::Regtest,
-            database_type: DatabaseType::Sqlite,
-            max_allocations_per_utxo: 5,
-            supported_schemas: vec![AssetSchema::Nia],
-            allow_reckless_schemas: false,
-            address_reuse_vanilla: false,
-            address_reuse_colored_auto: false,
-        };
-        let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(&keys, None)).unwrap();
-        let online = wallet
-            .go_online(OnlineOptions {
-                indexer_config: IndexerConfig::Electrum {
-                    url: ELECTRUM.to_string(),
-                },
-                skip_consistency_check: false,
-                vanilla_sync_lookback: 20,
-                failed_witness_receive_grace_secs: 0,
-                proxy_auth_keys: HashMap::new(),
-                evm_chains: HashMap::new(),
-            })
-            .unwrap();
+        let (mut wallet, online) = open_wallet(&dir, &keys);
         send_btc(&wallet.get_address().unwrap(), 1.0);
         mine(1);
         // electrs needs a moment to see the block
@@ -158,10 +170,11 @@ impl Party {
         });
         mine(1);
         let mut party = Self {
-            _dir: dir,
+            dir,
             wallet,
             online,
             proxy: PROXY.to_string(),
+            expiry_secs: 3_600,
         };
         party.wait_confirmed_utxos();
         party
@@ -187,14 +200,19 @@ impl Party {
     }
 
     fn send_begin(&mut self, asset_id: &str, recipients: Vec<Recipient>, dry_run: bool) -> String {
+        self.begin(HashMap::from([(asset_id.to_string(), recipients)]), dry_run)
+    }
+
+    /// Like `send_begin`, with recipients by asset.
+    fn begin(&mut self, recipients: HashMap<String, Vec<Recipient>>, dry_run: bool) -> String {
         self.wallet
             .send_begin(
                 self.online,
-                HashMap::from([(asset_id.to_string(), recipients)]),
+                recipients,
                 false,
                 0,
                 1,
-                now() + 3600,
+                now() + self.expiry_secs,
                 Some(self.proxy.clone()),
                 dry_run,
             )
@@ -205,6 +223,10 @@ impl Party {
     /// The zero-fee send: sign and post the consignment; nobody but the Fee Sponsor broadcasts.
     fn send(&mut self, asset_id: &str, recipients: Vec<Recipient>) -> Txid {
         let psbt = self.send_begin(asset_id, recipients, false);
+        self.sign_and_post(psbt)
+    }
+
+    fn sign_and_post(&mut self, psbt: String) -> Txid {
         let signed = self.wallet.sign_psbt(psbt, None).unwrap();
         self.wallet
             .send_end(self.online, signed)
@@ -256,7 +278,38 @@ struct World {
     bob_invoice: ReceiveData,
     sponsor: Sponsor,
     asset_id: String,
-    _fee_dir: TempDir,
+    /// what starting the Fee Sponsor needs
+    start: Start,
+}
+
+/// The Fee Sponsor's files and settings.
+struct Start {
+    dir: TempDir,
+    contract: String,
+    quote_ttl_secs: u64,
+    submit_window_secs: u64,
+}
+
+impl Start {
+    fn sponsor(&self, asset_id: &str, wallet: (Wallet, Online), node: BitcoindRpc) -> Sponsor {
+        let pool = Pool::from_seed(
+            self.dir.path().to_string_lossy().as_bytes(),
+            Network::Regtest,
+            TARGET,
+        );
+        let mut sponsor = Sponsor::new(
+            PRICING,
+            self.quote_ttl_secs,
+            self.submit_window_secs,
+            FeeWallet::new(wallet.0, wallet.1, vec![PROXY.to_string()]),
+            pool,
+            node,
+        );
+        // onboarding an accepted asset: imports its contract once
+        let wallet = sponsor.wallet();
+        wallet.accept_asset(asset_id, &self.contract).unwrap();
+        sponsor
+    }
 }
 
 fn world() -> World {
@@ -304,42 +357,23 @@ fn world_with_times(
         .unwrap();
 
     let fee_party = Party::funded();
-    let pool = Pool::from_seed(
-        fee_party._dir.path().to_string_lossy().as_bytes(),
-        Network::Regtest,
-        TARGET,
-    );
-    let Party {
-        _dir: fee_dir,
-        wallet,
-        online,
-        ..
-    } = fee_party;
-    let mut sponsor = Sponsor::new(
-        PRICING,
+    let contracts = fee_party.dir.path().to_string_lossy().into_owned();
+    let contract = sender.wallet.export_contract(asset_id.clone(), contracts);
+    let start = Start {
+        dir: fee_party.dir,
+        contract: contract.unwrap(),
         quote_ttl_secs,
         submit_window_secs,
-        FeeWallet::new(wallet, online, vec![PROXY.to_string()]),
-        pool,
-        sponsor_node,
-    );
-    // onboarding an accepted asset: import its contract once
-    let contracts = TempDir::new().unwrap();
-    let contract = sender
-        .wallet
-        .export_contract(
-            asset_id.clone(),
-            contracts.path().to_string_lossy().into_owned(),
-        )
-        .unwrap();
-    sponsor.wallet().accept_asset(&asset_id, &contract).unwrap();
+    };
+    let wallet = (fee_party.wallet, fee_party.online);
+    let sponsor = start.sponsor(&asset_id, wallet, sponsor_node);
     World {
         sender,
         bob,
         bob_invoice,
         sponsor,
         asset_id,
-        _fee_dir: fee_dir,
+        start,
     }
 }
 
@@ -498,6 +532,60 @@ fn sponsored_send_settles() {
 }
 
 #[test]
+fn fee_can_be_paid_in_another_asset() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    // the Fee Sponsor doesn't accept this one
+    let sent = w
+        .sender
+        .wallet
+        .issue_asset_nia("SENT".into(), "Sent".into(), 0, vec![ISSUED])
+        .unwrap()
+        .asset_id;
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let begin = |w: &mut World, fee: Recipient, dry_run| {
+        let recipients = HashMap::from([
+            (sent.clone(), vec![to_bob.clone()]),
+            (w.asset_id.clone(), vec![fee]),
+        ]);
+        w.sender.begin(recipients, dry_run)
+    };
+    // sized with a placeholder for the Fee Sponsor, since its asset may add an input
+    let unused = w.bob.wallet.blind_receive(
+        Some(w.bob.online),
+        None,
+        Assignment::Any,
+        ReceiveAmountPolicy::Whatever,
+        now() + 86_400,
+        vec![PROXY.to_string()],
+        1,
+        None,
+        None,
+    );
+    let placeholder = blind_recipient(&unused.unwrap(), 1);
+    let sized = begin(&mut w, placeholder, true);
+    let vsize = estimate_parent_vsize(&Psbt::from_str(&sized).unwrap());
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let psbt = begin(&mut w, sponsor_recipient(&quote).unwrap(), false);
+    let txid = w.sender.sign_and_post(psbt);
+
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    mine(1);
+    wait_for("everybody settles", || {
+        w.sender.refresh();
+        w.bob.refresh();
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "settled"
+            && w.sender.sender_status(&txid) == TransferStatus::Settled
+            && w.bob.balance(&sent) == TO_BOB
+    });
+    assert_eq!(w.sender.balance(&sent), ISSUED - TO_BOB);
+    assert_eq!(w.sender.balance(&w.asset_id), ISSUED - quote.fee_amount);
+}
+
+#[test]
 fn underpaid_send_is_nacked() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -524,6 +612,50 @@ fn underpaid_send_is_nacked() {
     assert!(known(&w));
     w.sponsor.forget_finished(0);
     assert!(!known(&w));
+}
+
+#[test]
+#[ignore = "takes over 5 minutes, the shortest expiry that rgb-lib allows"]
+fn transfer_that_another_recipient_refused_was_not_released() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let quote = w.sponsor.quote(&w.asset_id, 300).unwrap();
+    let picky = w
+        .bob
+        .wallet
+        .blind_receive(
+            Some(w.bob.online),
+            None,
+            Assignment::Fungible(TO_BOB),
+            ReceiveAmountPolicy::AtLeast,
+            now() + 86_400,
+            vec![PROXY.to_string()],
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    let too_little = blind_recipient(&picky, TO_BOB - 1);
+    w.sender.expiry_secs = 310;
+    let sent_at = now();
+    w.sender.send(
+        &w.asset_id,
+        vec![too_little, sponsor_recipient(&quote).unwrap()],
+    );
+    wait_for("accepted by us only", || {
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "acked"
+    });
+    let acked = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(!acked.released && acked.reason.is_none());
+    // we only learn of the refusal once the operation expires
+    while now() <= sent_at + 310 {
+        sleep(Duration::from_secs(1));
+    }
+    run_until(&mut w, &quote, |s| *s == TransferState::Failed);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(!report.released);
+    assert!(report.reason.unwrap().starts_with("another recipient"));
 }
 
 #[test]
@@ -942,6 +1074,9 @@ fn package_is_not_submitted_too_late() {
         TransferState::Expired
     );
     assert!(!in_mempool(&txid));
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(report.released);
+    assert_eq!(report.reason.unwrap(), "not broadcast in time");
 }
 
 #[test]
@@ -1175,6 +1310,24 @@ fn lost_raise_reply_is_recovered() {
     assert_ne!(raised, first);
     assert!(in_mempool(&raised));
     assert_eq!(submissions.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn invoice_without_a_quote_is_withdrawn() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let quote = w.sponsor.quote(&w.asset_id, 300).unwrap();
+    // an invoice the sponsor has no quote for
+    let wallet = w.sponsor.wallet();
+    let unseen = wallet.invoice(&w.asset_id, 1, now() + 7_200).unwrap();
+
+    assert_eq!(w.sponsor.withdraw_unknown_invoices().unwrap(), 1);
+    let mut status = |id: &str| {
+        let transfer = w.sponsor.wallet().transfer(&w.asset_id, id);
+        transfer.unwrap().unwrap().status
+    };
+    assert_eq!(status(&unseen.recipient_id), TransferStatus::Failed);
+    assert_eq!(status(&quote.quote_id), TransferStatus::WaitingCounterparty);
 }
 
 #[test]
@@ -1441,17 +1594,33 @@ fn parent_double_spent_before_submitting_is_not_paid() {
 }
 
 #[test]
-fn tx_is_not_unknown_while_the_node_indexes() {
+fn tx_is_not_unknown_while_the_node_indexes_or_starts() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let unknown = Txid::from_str(&"ab".repeat(32)).unwrap();
     assert_eq!(node().tx_confirmations(&unknown).unwrap(), None);
-    let indexing = node_behind(|_, reply| {
+    // the errors must be the node's, not those of a proxy that panicked
+    let busy = "Blockchain transactions are still in the process of being indexed.";
+    let indexing = node_behind(|request, reply| {
+        if !request.contains("getrawtransaction") {
+            return Some(reply);
+        }
         let done = "Use gettransaction for wallet transactions.";
         assert!(reply.contains(done), "{reply}");
-        let busy = "Blockchain transactions are still in the process of being indexed.";
         Some(reply.replace(done, busy))
     });
-    assert!(indexing.tx_confirmations(&unknown).is_err());
+    let error = indexing.tx_confirmations(&unknown).unwrap_err().to_string();
+    assert!(error.contains(busy), "{error}");
+
+    let starting = node_behind(|request, reply| {
+        if !request.contains("getmempoolinfo") {
+            return Some(reply);
+        }
+        let loaded = r#""loaded":true"#;
+        assert!(reply.contains(loaded), "{reply}");
+        Some(reply.replace(loaded, r#""loaded":false"#))
+    });
+    let error = starting.tx_confirmations(&unknown).unwrap_err().to_string();
+    assert!(error.contains("the mempool is still loading"), "{error}");
 }
 
 /// The API of a running Fee Sponsor.
@@ -1529,7 +1698,7 @@ fn sponsored_send_over_the_api_settles() {
         bob_invoice,
         sponsor,
         asset_id,
-        _fee_dir,
+        start: _start,
     } = world();
     let api = Api::serve(sponsor, 1);
     assert_eq!(
@@ -1545,13 +1714,23 @@ fn sponsored_send_over_the_api_settles() {
     let quote = api.quote(&asset_id, vsize);
     let limit = |name: &str| accepted[name].as_str().unwrap().parse::<u64>().unwrap();
     assert!((limit("min_fee_amount")..=limit("max_fee_amount")).contains(&quote.fee_amount));
-    assert_eq!(api.status(&quote), json!({"state": "quoted"}));
+    // what a wallet works out without a quote is what the quote asks for
+    let number = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+    let terms = &assets["result"];
+    let price = &accepted["units_per_sat"];
+    let sats = (vsize + number(&terms["child_vsize"])) * number(&terms["fee_rate"]);
+    let estimate = (sats * number(&price["numerator"])).div_ceil(number(&price["denominator"]));
+    assert_eq!(estimate, quote.fee_amount);
+    assert_eq!(
+        api.status(&quote),
+        json!({"state": "quoted", "released": false})
+    );
 
     let txid = sender.send(&asset_id, vec![to_bob, sponsor_recipient(&quote).unwrap()]);
     // the recipient hasn't accepted yet
     assert_eq!(
         api.wait_until(&quote, "acked", || {}),
-        json!({"state": "acked", "txid": txid.to_string()})
+        json!({"state": "acked", "released": false, "txid": txid.to_string()})
     );
     let submitted = api.wait_until(&quote, "submitted", || bob.refresh());
     assert_eq!(submitted["txid"], txid.to_string());
@@ -1566,6 +1745,7 @@ fn sponsored_send_over_the_api_settles() {
         settled,
         json!({
             "state": "settled",
+            "released": true,
             "txid": txid.to_string(),
             "child_txid": child.to_string(),
             "fee_rate": "2",
@@ -1640,4 +1820,132 @@ fn api_refuses_quotes_while_the_node_is_down() {
     assert_eq!(status(post().send_string("{}")), 415);
     let json = post().set("Content-Type", "application/json");
     assert_eq!(status(json.send_string(&" ".repeat(20_000))), 413);
+}
+
+/// The program, killed when dropped.
+struct Program(Child);
+
+impl Program {
+    /// Start it and return what it prints on stdout up to its addresses: the pool's and the RGB
+    /// wallet's. Its log goes to the file `log`.
+    fn start(settings: &Path, log: &Path) -> (Self, [String; 2]) {
+        let log = File::options().create(true).append(true).open(log).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
+            .arg(settings)
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let addresses = ["Pool address: ", "RGB wallet address: "].map(|name| {
+            let line = lines.next().expect("started").unwrap();
+            line.strip_prefix(name).unwrap().to_string()
+        });
+        (Self(child), addresses)
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn program_sponsors_a_transfer() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sender = Party::funded();
+    let asset = sender
+        .wallet
+        .issue_asset_nia("USDT".into(), "Tether".into(), 0, vec![ISSUED]);
+    let asset_id = asset.unwrap().asset_id;
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let contracts = dir.path().to_string_lossy().into_owned();
+    let contract = sender.wallet.export_contract(asset_id.clone(), contracts);
+
+    // the example settings, plus the asset
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap().to_string();
+    drop(free);
+    let data = at("data");
+    let settings = include_str!("../settings.example.toml")
+        .replace("\"data\"", &format!("{data:?}"))
+        .replace("127.0.0.1:3200", &address);
+    let asset = format!(
+        "[[assets]]\nasset_id = {asset_id:?}\ncontract = {:?}\n",
+        contract.unwrap()
+    );
+    let settings = format!("{settings}{asset}");
+    std::fs::write(at("settings.toml"), settings).unwrap();
+    let start = || Program::start(&at("settings.toml"), &at("log"));
+
+    // the first start makes the wallets, the second one the RGB wallet's UTXOs
+    let (program, addresses) = start();
+    let api = Api {
+        url: format!("http://{address}/json-rpc"),
+        _rt: tokio::runtime::Runtime::new().unwrap(),
+    };
+    let serving = || {
+        ureq::get(&api.url)
+            .call()
+            .is_err_and(|e| e.kind() == ureq::ErrorKind::HTTP)
+    };
+    wait_for("serving", serving);
+    drop(program);
+    for address in &addresses {
+        send_btc(address, 0.01);
+    }
+    mine(1);
+    let accepting =
+        || serving() && api.call("server.info", json!({}))["result"]["accepting_quotes"] == true;
+    // the indexer may need a moment to see the block
+    let mut program = None;
+    wait_for("UTXOs made", || {
+        drop(program.take());
+        let (started, again) = start();
+        assert_eq!(again[0], addresses[0]);
+        program = Some(started);
+        wait_for("serving", serving);
+        let log = std::fs::read_to_string(at("log")).unwrap();
+        log.contains("created 5 UTXOs")
+    });
+    // and the pool splits its coin
+    mine(1);
+    wait_for("accepting quotes", || {
+        mine(1);
+        sleep(Duration::from_secs(1));
+        accepting()
+    });
+
+    let mut program = program.unwrap();
+    let quote = api.quote(&asset_id, 300);
+    let to_sponsor = sponsor_recipient(&quote).unwrap();
+    let txid = sender.send(&asset_id, vec![to_sponsor]);
+    let notify = || drop(api.call("transfer.notify", json!({"quote_id": quote.quote_id})));
+    let submitted = api.wait_until(&quote, "submitted", notify);
+    assert_eq!(submitted["txid"], txid.to_string());
+    mine(1);
+    api.wait_until(&quote, "settled", || {});
+
+    // stopped in an orderly way
+    let pid = program.0.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    assert!(program.0.wait().unwrap().success());
+
+    let file = data.join("mnemonic");
+    let mode = file.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mnemonic = std::fs::read_to_string(&file).unwrap();
+    let log = std::fs::read_to_string(at("log")).unwrap();
+    assert!(!log.contains(mnemonic.trim()) && !log.contains("default_password"));
+
+    // lost keys aren't replaced by new ones
+    std::fs::remove_file(&file).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
+        .arg(at("settings.toml"))
+        .output();
+    assert!(!refused.unwrap().status.success());
+    assert!(!file.exists());
 }
