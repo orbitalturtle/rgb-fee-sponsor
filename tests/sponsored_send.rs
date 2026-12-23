@@ -2114,13 +2114,17 @@ impl Api {
     }
 
     /// `params` with a fresh `client_ref` and a proof of work at the current difficulty.
-    fn proved(&self, mut params: Value) -> Value {
+    fn proved(&self, params: Value) -> Value {
+        let info = self.call("server.info", json!({}));
+        let difficulty = info["result"]["pow_difficulty"].as_str().unwrap();
+        self.proved_at(params, difficulty.parse().unwrap())
+    }
+
+    fn proved_at(&self, mut params: Value, difficulty: u32) -> Value {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let count = COUNT.fetch_add(1, Ordering::SeqCst);
         let client_ref = format!("{:032x}", now() as usize * 1_000 + count);
-        let info = self.call("server.info", json!({}));
-        let difficulty = info["result"]["pow_difficulty"].as_str().unwrap();
-        let proof = Proof::solve(&client_ref, now(), difficulty.parse().unwrap());
+        let proof = Proof::solve(&client_ref, now(), difficulty);
         let map = params.as_object_mut().unwrap();
         map.insert("client_ref".to_string(), json!(client_ref));
         map.insert(
@@ -2131,9 +2135,21 @@ impl Api {
         params
     }
 
+    /// `quote.create` with a proof of work, made again as a wallet does if the difficulty rose
+    /// since `server.info` gave it.
+    fn create(&self, params: Value) -> Value {
+        let reply = self.call("quote.create", self.proved(params.clone()));
+        if reply["error"]["code"] != -1105 {
+            return reply;
+        }
+        let difficulty = reply["error"]["data"]["pow_difficulty"].as_str().unwrap();
+        let params = self.proved_at(params, difficulty.parse().unwrap());
+        self.call("quote.create", params)
+    }
+
     fn quote(&self, asset_id: &str, vsize: u64) -> Quote {
         let params = json!({"asset_id": asset_id, "vsize": vsize.to_string()});
-        let reply = self.call("quote.create", self.proved(params));
+        let reply = self.create(params);
         let text = |name: &str| {
             let value = reply["result"][name].as_str();
             value.unwrap_or_else(|| panic!("{reply}")).to_string()
@@ -2270,6 +2286,45 @@ fn underpaid_send_is_reported_by_the_api() {
 }
 
 #[test]
+fn api_quotes_no_more_than_the_pool_can_fund() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let w = world();
+    let api = Api::serve(w.sponsor, 3_600);
+    // one coin each, since a quote reserves none until the release
+    let quotes: Vec<Quote> = (0..3).map(|_| api.quote(&w.asset_id, 300)).collect();
+    let params = json!({"asset_id": w.asset_id, "vsize": "300"});
+    let reply = api.create(params.clone());
+    assert_eq!(reply["error"]["code"], -1100, "{reply}");
+
+    // a quote given back frees its coin
+    let cancelled = api.call("quote.cancel", json!({"quote_id": quotes[0].quote_id}));
+    assert_eq!(cancelled["result"], true, "{cancelled}");
+    let reply = api.create(params);
+    assert!(reply["result"]["quote_id"].is_string(), "{reply}");
+}
+
+#[test]
+fn api_refuses_an_invalid_topup_as_invalid_without_coins_too() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let (topup, _) = topup_request(&mut w.sender);
+    let api = Api::serve(w.sponsor, 3_600);
+    let params = json!({
+        "asset_id": w.asset_id,
+        "vsize": "300",
+        "topup_sats": "1000000",
+        "topup_address": topup.address,
+    });
+    let reply = api.create(params);
+    assert_eq!(reply["error"]["code"], -1200, "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["fields"],
+        json!(["topup_sats"]),
+        "{reply}"
+    );
+}
+
+#[test]
 fn proof_of_work_rises_as_slots_run_low() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -2278,6 +2333,12 @@ fn proof_of_work_rises_as_slots_run_low() {
         quotes.push(quote);
     }
     w.sponsor.cancel(&quotes[0].quote_id).unwrap();
+    // a coin for each open quote and one more, or the API refuses at once
+    let address = w.sponsor.pool().address().to_string();
+    for _ in 0..quotes.len() {
+        send_btc(&address, 0.001);
+    }
+    mine(1);
     let api = Api::serve(w.sponsor, 3_600);
     let info = api.call("server.info", json!({}))["result"].clone();
     let difficulty: u32 = info["pow_difficulty"].as_str().unwrap().parse().unwrap();
@@ -2319,6 +2380,35 @@ fn proof_of_work_rises_as_slots_run_low() {
 }
 
 #[test]
+fn proof_of_work_rises_as_coins_run_low() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // 3 coins of the 4 the pool aims for, and plenty of UTXO slots
+    let mut w = world();
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert_eq!(w.sponsor.free_coins(), (2, 4));
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert_eq!(w.sponsor.free_coins(), (1, 4));
+    let api = Api::serve(w.sponsor, 3_600);
+    let client_ref = "0123456789abcdef0123456789abcdef";
+    let none = (0..)
+        .map(|n| Proof {
+            timestamp: now(),
+            nonce: n.to_string(),
+        })
+        .find(|p| p.zero_bits(client_ref) == 0)
+        .unwrap();
+    let params = json!({
+        "asset_id": w.asset_id,
+        "vsize": "300",
+        "client_ref": client_ref,
+        "pow_timestamp": none.timestamp.to_string(),
+        "pow_nonce": none.nonce,
+    });
+    let reply = api.call("quote.create", params);
+    assert_eq!(reply["error"]["code"], -1105, "{reply}");
+}
+
+#[test]
 fn api_refuses_quotes_while_the_node_is_down() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let unreachable = BitcoindRpc::new("http://127.0.0.1:1", "user", "password");
@@ -2328,7 +2418,7 @@ fn api_refuses_quotes_while_the_node_is_down() {
     assert_eq!(info["result"]["accepting_quotes"], false);
     let quote = |asset_id: &str, vsize: &str| {
         let params = json!({"asset_id": asset_id, "vsize": vsize});
-        api.call("quote.create", api.proved(params))["error"]["code"].clone()
+        api.create(params)["error"]["code"].clone()
     };
     assert_eq!(quote(&w.asset_id, "300"), -1100);
     // requests that we would never accept say so all the same

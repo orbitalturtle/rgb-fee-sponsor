@@ -53,8 +53,8 @@ pub fn is_valid_nonce(nonce: &str) -> bool {
     (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-/// The difficulty while `free` of `total` UTXO slots are free: 0 while at least half are, then
-/// rising to `max` as the last ones go.
+/// The difficulty while `free` of `total` UTXO slots or pool coins are free: 0 while at least half
+/// are, then rising to `max` as the last ones go.
 pub fn difficulty(free: u64, total: u64, max: u32) -> u32 {
     if total == 0 || free * 2 >= total {
         return 0;

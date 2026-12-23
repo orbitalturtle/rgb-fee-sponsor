@@ -213,6 +213,8 @@ pub(crate) struct Entry {
     pub txid: Option<Txid>,
     /// sat/vB the confirmed child paid
     pub fee_rate: Option<u64>,
+    /// sat/vB the quote was priced at. Its child gets a coin that can pay at least this
+    pub quoted_fee_rate: u64,
     /// confirmations of the parent
     pub confirmations: u64,
     /// the package sent to the node, which may or may not have accepted it, e.g. if its reply was
@@ -424,13 +426,26 @@ impl Sponsor {
 
     /// Whether we can sponsor a parent of `parent_vsize` right now, and if not, why. Never reads
     /// the node's whole UTXO set, as [`Sponsor::quote`] can.
-    pub fn check_ready(&mut self, parent_vsize: u64) -> Result<(), Error> {
+    pub fn check_ready(
+        &mut self,
+        parent_vsize: u64,
+        topup: Option<&TopupRequest>,
+    ) -> Result<(), Error> {
+        // an invalid top-up is the wallet's error, not a lack of coins
+        let topup = topup.map(|t| self.check_topup(t)).transpose()?;
         self.pricing.check_fee_rate()?;
-        let coin_value = self.coin_value(parent_vsize, None);
+        let coin_value = self.coin_value(parent_vsize, topup.as_ref());
         if !self.pool.has_known_coin(&self.bitcoind_rpc, coin_value)? {
             return Err(Error::NoFunds(coin_value.to_sat()));
         }
-        Ok(())
+        enough_coins(
+            &self.pricing,
+            &self.pool,
+            self.quotes.values(),
+            coin_value,
+            now(),
+        )
+        .map_err(|largest| Error::NoFunds(largest.to_sat()))
     }
 
     /// Take back a quote that its sender never got.
@@ -446,12 +461,23 @@ impl Sponsor {
     pub fn forget_finished(&mut self, keep_secs: u64) {
         let now = now();
         self.quotes.retain(|_, e| {
-            // until the top-up sent on its own confirms, since it holds a coin
+            // until the top-up sent on its own confirms, since it holds a coin, and until a top-up we
+            // owe is sent
             let holds_coin = matches!(e.topup_sent, Some((_, Some(_))));
             holds_coin
+                || owes_topup(e)
                 || e.finished_at
                     .is_none_or(|at| now < at.saturating_add(keep_secs))
         });
+    }
+
+    /// How many of the pool's coins no transfer counts against yet (see [`enough_coins`]), and how
+    /// many it aims for.
+    pub fn free_coins(&self) -> (u64, u64) {
+        let (counted, largest) =
+            counted_against_coins(&self.pricing, self.quotes.values(), Amount::ZERO, now());
+        let free = self.pool.count_known(largest).saturating_sub(counted);
+        (free as u64, self.pool.target().coins as u64)
     }
 
     /// See [`FeeWallet::free_slots`].
@@ -572,6 +598,7 @@ impl Sponsor {
             progress: Progress::Quoted,
             txid: None,
             fee_rate: None,
+            quoted_fee_rate: self.pricing.fee_rate,
             confirmations: 0,
             package: None,
             topup_sent: None,
@@ -714,16 +741,14 @@ impl Sponsor {
                     Some(0) => {}
                     Some(_) => {
                         self.update(id, |e| e.topup_sent = Some((tx, None)))?;
-                        self.pool.release(&coin);
+                        self.pool.spent(&coin);
                     }
                     None => self.bitcoind_rpc.send_raw_transaction(&tx)?,
                 }
                 return Ok(());
             }
         }
-        // the quote priced it at no more than this
-        let fee_rate = self.pricing.fee_rate.min(self.pricing.max_fee_rate);
-        let fee = Amount::from_sat(fee_rate.saturating_mul(TOPUP_TX_VSIZE));
+        let fee = self.topup_fee();
         let min = topup.value + fee + Amount::from_sat(MIN_CHANGE_SATS);
         let coin = self.pool.take(&self.bitcoind_rpc, min, min)?;
         let tx = match build_topup(&coin, &self.pool, &topup, fee) {
@@ -839,10 +864,10 @@ impl Sponsor {
                 }
                 let transfer = self.wallet.transfer(&quote.asset_id, id)?;
                 if transfer.as_ref().is_some_and(fee_wallet::is_failed) {
-                    // it can't settle any more (see the README), so our coin goes back
+                    // it can't settle any more (see the README). Our child confirmed and spent its coin
                     if let Some(package) = self.quotes[id].package.clone() {
                         self.update(id, |e| e.package = None)?;
-                        self.pool.release(&package.coin);
+                        self.pool.spent(&package.coin);
                     }
                     return Ok(None);
                 }
@@ -859,7 +884,7 @@ impl Sponsor {
                 })?;
                 // spent by our child, which is now settled
                 if let Some(coin) = coin {
-                    self.pool.release(&coin);
+                    self.pool.spent(&coin);
                 }
                 Ok(None)
             }
@@ -1064,16 +1089,16 @@ impl Sponsor {
         coin_value(self.pricing.fee_rate, parent_vsize, topup)
     }
 
+    fn topup_fee(&self) -> Amount {
+        topup_fee(&self.pricing)
+    }
+
     fn fund_and_submit(&mut self, id: &str, parent: &Transaction) -> Result<TransferState, Error> {
         let vsize = parent.vsize() as u64;
         let topup = self.quotes[id].quote.topup.clone();
-        // with room to raise the fee, if possible. Above our quoting limit, a coin that can pay the
-        // limit will do: the first child pays what it can
         let pricing = self.pricing;
-        let wanted = pricing.max_fee_rate.max(pricing.fee_rate);
-        let wanted = coin_value(wanted, vsize, topup.as_ref());
-        let min = pricing.fee_rate.min(pricing.max_fee_rate);
-        let min = coin_value(min, vsize, topup.as_ref());
+        let quoted = self.quotes[id].quoted_fee_rate;
+        let (min, wanted) = release_coin(&pricing, quoted, vsize, topup.as_ref());
         let coin = self.pool.take(&self.bitcoind_rpc, min, wanted)?;
         let package = Package {
             parent: parent.clone(),
@@ -1139,6 +1164,86 @@ fn double_spent(input: usize) -> TransferState {
 
 /// What a coin must be worth to pay for a parent of `parent_vsize` and `topup` at `fee_rate`, and
 /// leave some change.
+/// The fee of a top-up sent on its own: the quote priced it at no more than this.
+fn topup_fee(pricing: &Pricing) -> Amount {
+    let fee_rate = pricing.fee_rate.min(pricing.max_fee_rate);
+    Amount::from_sat(fee_rate.saturating_mul(TOPUP_TX_VSIZE))
+}
+
+/// The smallest coin that can send `topup` on its own.
+fn topup_coin_value(pricing: &Pricing, topup: &Topup) -> Amount {
+    Amount::from_sat(topup.sats) + topup_fee(pricing) + Amount::from_sat(MIN_CHANGE_SATS)
+}
+
+/// The smallest coin for the child of a parent of `vsize` quoted at `quoted_fee_rate`, and the
+/// coin it should get if possible.
+fn release_coin(
+    pricing: &Pricing,
+    quoted_fee_rate: u64,
+    vsize: u64,
+    topup: Option<&Topup>,
+) -> (Amount, Amount) {
+    // with room to raise the fee, if possible. Otherwise a coin of the size counted for the quote
+    // (see `enough_coins`), even if the market has risen since: the first child pays what it can
+    let wanted = pricing.max_fee_rate.max(pricing.fee_rate);
+    let wanted = coin_value(wanted, vsize, topup);
+    (coin_value(quoted_fee_rate, vsize, topup), wanted)
+}
+
+/// Whether the pool's known coins can fund a new transfer that needs a coin of `needed`, on top of
+/// what `entries` may still need at `now`. If not, the coin size it counted.
+fn enough_coins<'a>(
+    pricing: &Pricing,
+    pool: &Pool,
+    entries: impl Iterator<Item = &'a Entry> + Clone,
+    needed: Amount,
+    now: u64,
+) -> Result<(), Amount> {
+    let (counted, largest) = counted_against_coins(pricing, entries, needed, now);
+    if counted >= pool.count_known(largest) {
+        return Err(largest);
+    }
+    Ok(())
+}
+
+/// How many transfers count against our coins (see [`enough_coins`]), and the coin the largest of
+/// them and `needed` need.
+fn counted_against_coins<'a>(
+    pricing: &Pricing,
+    entries: impl Iterator<Item = &'a Entry> + Clone,
+    needed: Amount,
+    now: u64,
+) -> (usize, Amount) {
+    // We reserve no coin before the release, and can't NACK a payment, so each open quote and each
+    // transfer we may still fund counts against our coins already: otherwise more could be paid
+    // and released than we can fund, and their senders' assets would be locked. Transfers that
+    // share an input count twice, since we don't know their inputs yet.
+    let waiting: Vec<&Entry> = entries
+        .clone()
+        // past the deadline we fund none of them
+        .filter(|e| {
+            e.package.is_none()
+                && now <= e.submit_by
+                && matches!(
+                    e.state,
+                    TransferState::Quoted | TransferState::SubmittedByOthers { .. }
+                )
+        })
+        .collect();
+    // so is a top-up we still owe for a parent somebody else's child paid
+    let owed: Vec<&Topup> = entries
+        .filter(|e| owes_topup(e))
+        .filter_map(|e| e.quote.topup.as_ref())
+        .collect();
+    // each counted against coins that can fund the largest of them
+    let largest = waiting
+        .iter()
+        .map(|e| coin_value(e.quoted_fee_rate, e.quote.max_vsize, e.quote.topup.as_ref()))
+        .chain(owed.iter().map(|t| topup_coin_value(pricing, t)))
+        .fold(needed, Amount::max);
+    (waiting.len() + owed.len(), largest)
+}
+
 pub fn coin_value(fee_rate: u64, parent_vsize: u64, topup: Option<&Topup>) -> Amount {
     let fee = package_sats(fee_rate, parent_vsize, topup.is_some());
     let topup = topup.map_or(0, |t| t.sats);
@@ -1150,4 +1255,227 @@ pub(crate) fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")
         .as_secs()
+}
+
+/// Whether we owe `entry` a top-up on its own: somebody else's child paid for its parent, without
+/// the top-up, and it isn't sent yet.
+fn owes_topup(entry: &Entry) -> bool {
+    entry.quote.topup.is_some()
+        && entry.topup_sent.is_none()
+        && matches!(
+            entry.state,
+            TransferState::Confirmed {
+                child_txid: None,
+                ..
+            } | TransferState::Settled {
+                child_txid: None,
+                ..
+            }
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use rgb_lib::{
+        BitcoinNetwork,
+        bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version},
+    };
+
+    use super::*;
+    use crate::pool::{self, Target};
+
+    const PRICING: Pricing = Pricing {
+        fee_rate: 2,
+        max_fee_rate: 20,
+        units_per_sat: (1, 1),
+        max_parent_vsize: 1_000,
+        max_topup_sats: 10_000,
+    };
+    const VSIZE: u64 = 300;
+
+    fn topup(sats: u64) -> Option<Topup> {
+        Some(Topup {
+            sats,
+            script_pubkey: ScriptBuf::new(),
+        })
+    }
+
+    fn entry(state: TransferState, topup: Option<Topup>) -> Entry {
+        let script = ScriptBuf::from_hex("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
+        let recipient =
+            rgb_lib::no_wallet::recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
+        Entry {
+            quote: Quote {
+                quote_id: "quote".to_string(),
+                asset_id: "asset".to_string(),
+                fee_amount: 1,
+                invoice: Invoice::new(format!("rgb:~/~/~/{recipient}")).unwrap(),
+                max_vsize: VSIZE,
+                expires_at: 0,
+                topup,
+                client_ref: None,
+            },
+            submit_by: SUBMIT_BY,
+            state,
+            finished_at: None,
+            progress: Progress::Quoted,
+            txid: None,
+            fee_rate: None,
+            quoted_fee_rate: PRICING.fee_rate,
+            confirmations: 0,
+            package: None,
+            topup_sent: None,
+        }
+    }
+
+    /// The UNIX time the tests check at: before the deadline of the entries.
+    const NOW: u64 = 1_000;
+    /// The deadline of the entries.
+    const SUBMIT_BY: u64 = 2_000;
+
+    fn parent() -> Txid {
+        Txid::all_zeros()
+    }
+
+    fn confirmed_by_others() -> TransferState {
+        TransferState::Confirmed {
+            parent_txid: parent(),
+            child_txid: None,
+        }
+    }
+
+    /// The coin a quote without a top-up needs.
+    fn plain() -> Amount {
+        coin_value(PRICING.fee_rate, VSIZE, None)
+    }
+
+    fn check(coins: &[u64], entries: &[Entry]) -> Result<(), Amount> {
+        check_at(coins, entries, NOW)
+    }
+
+    fn check_at(coins: &[u64], entries: &[Entry], now: u64) -> Result<(), Amount> {
+        let target = Target {
+            coins: coins.len(),
+            coin_value: plain(),
+        };
+        let pool = pool::with_known(target, coins);
+        enough_coins(&PRICING, &pool, entries.iter(), plain(), now)
+    }
+
+    #[test]
+    fn each_open_quote_counts_against_a_coin() {
+        let coins = [plain().to_sat(); 2];
+        assert_eq!(check(&coins, &[]), Ok(()));
+        assert_eq!(check(&coins, &[entry(TransferState::Quoted, None)]), Ok(()));
+        let quoted = [
+            entry(TransferState::Quoted, None),
+            entry(TransferState::Quoted, None),
+        ];
+        assert_eq!(check(&coins, &quoted), Err(plain()));
+        // so does a parent somebody else submitted, which we may still fund
+        let others = TransferState::SubmittedByOthers {
+            parent_txid: parent(),
+        };
+        let waiting = [entry(TransferState::Quoted, None), entry(others, None)];
+        assert_eq!(check(&coins, &waiting), Err(plain()));
+    }
+
+    #[test]
+    fn ended_transfers_count_against_no_coin() {
+        let child = Some(Txid::all_zeros());
+        for state in [
+            TransferState::Failed,
+            TransferState::Expired,
+            TransferState::Unpaid("spent elsewhere".to_string()),
+            TransferState::Confirmed {
+                parent_txid: parent(),
+                child_txid: child,
+            },
+            TransferState::Settled {
+                parent_txid: parent(),
+                child_txid: child,
+            },
+            // somebody else paid, and there is no top-up to send
+            confirmed_by_others(),
+        ] {
+            let ended = [entry(state.clone(), None), entry(state.clone(), None)];
+            assert_eq!(check(&[plain().to_sat()], &ended), Ok(()), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn coins_are_counted_at_the_size_of_the_largest_quote() {
+        let with_topup = coin_value(PRICING.fee_rate, VSIZE, topup(10_000).as_ref());
+        let quoted = [entry(TransferState::Quoted, topup(10_000))];
+        // neither coin can fund the quote with the top-up
+        assert_eq!(check(&[plain().to_sat(); 2], &quoted), Err(with_topup));
+        assert_eq!(check(&[with_topup.to_sat(); 2], &quoted), Ok(()));
+    }
+
+    #[test]
+    fn coins_are_counted_at_the_fee_rate_of_each_quote() {
+        // quoted before the market fell
+        let mut quoted = entry(TransferState::Quoted, None);
+        quoted.quoted_fee_rate = 10;
+        let then = coin_value(10, VSIZE, None);
+        assert_eq!(check(&[plain().to_sat(); 2], &[quoted]), Err(then));
+        // and its child gets a coin of that size
+        assert_eq!(release_coin(&PRICING, 10, VSIZE, None).0, then);
+    }
+
+    #[test]
+    fn a_child_gets_a_coin_of_the_size_counted_after_the_market_rose() {
+        let risen = Pricing {
+            fee_rate: 10,
+            ..PRICING
+        };
+        let (min, wanted) = release_coin(&risen, PRICING.fee_rate, VSIZE, None);
+        assert_eq!(min, plain());
+        assert_eq!(wanted, coin_value(PRICING.max_fee_rate, VSIZE, None));
+    }
+
+    #[test]
+    fn nothing_past_its_deadline_counts_against_a_coin() {
+        let others = TransferState::SubmittedByOthers {
+            parent_txid: parent(),
+        };
+        let waiting = [
+            entry(TransferState::Quoted, None),
+            entry(others.clone(), None),
+        ];
+        let coins = [plain().to_sat(); 2];
+        assert_eq!(check(&coins, &waiting), Err(plain()));
+        assert_eq!(check_at(&coins, &waiting, SUBMIT_BY + 1), Ok(()));
+    }
+
+    #[test]
+    fn an_owed_topup_counts_against_a_coin_until_it_is_sent() {
+        let large = 2 * plain().to_sat();
+        let settled = TransferState::Settled {
+            parent_txid: parent(),
+            child_txid: None,
+        };
+        for state in [confirmed_by_others(), settled] {
+            let owed = [entry(state.clone(), topup(1_000))];
+            assert!(check(&[large], &owed).is_err(), "{state:?}");
+            let mut sent = entry(state.clone(), topup(1_000));
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![],
+                output: vec![],
+            };
+            sent.topup_sent = Some((tx, None));
+            assert_eq!(check(&[large], &[sent]), Ok(()), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_coin_too_small_for_an_owed_topup_is_not_counted() {
+        let topup_coin = topup_coin_value(&PRICING, topup(10_000).as_ref().unwrap());
+        assert!(topup_coin > plain());
+        let owed = [entry(confirmed_by_others(), topup(10_000))];
+        assert_eq!(check(&[plain().to_sat(); 3], &owed), Err(topup_coin));
+        assert_eq!(check(&[topup_coin.to_sat(); 3], &owed), Ok(()));
+    }
 }

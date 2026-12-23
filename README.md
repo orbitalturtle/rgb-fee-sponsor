@@ -105,6 +105,11 @@ parent, the sender's TX, so it can't spend the change of another child before th
 coin therefore funds one transfer per block, and `coins` is how many transfers can be funded in the
 same block.
 
+A paid transfer can't be refused, so the program accepts no more payments than it can fund. Every
+open quote, and every transfer it may still fund, needs a free coin of its own, large enough for the
+largest of them. Above that, `quote.create` fails with `-1100`. So `coins` is also how many quotes
+can be open at once.
+
 The program looks after the coins:
 - Every 10 minutes, or sooner once it runs out, it counts the free coins of at least `coin_sats`.
   If fewer than half of `coins` are, it splits its largest coin into the missing ones, in one TX of

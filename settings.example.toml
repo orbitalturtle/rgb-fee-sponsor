@@ -35,8 +35,9 @@ max_parent_vsize = 1000
 # sats, the largest top-up to send a sender with a quote (0 for none)
 max_topup_sats = 10000
 
-# The BTC coins that pay the fees: how many to keep ready, and their size. See "The pool's coins"
-# in the README for how to choose them
+# The BTC coins that pay the fees: how many to keep ready, and their size. Each open quote counts
+# against a coin, so this is also how many quotes can be open at once. See "The pool's coins" in the
+# README for how to choose them
 [pool]
 coins = 4
 coin_sats = 40000

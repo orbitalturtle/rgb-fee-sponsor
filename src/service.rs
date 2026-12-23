@@ -335,7 +335,7 @@ fn run(
                 Err(e) => log::error!("no pass over the transfers: {e}"),
             }
             sponsor.forget_finished(config.keep_secs);
-            let ready = sponsor.check_ready(MIN_PARENT_VSIZE);
+            let ready = sponsor.check_ready(MIN_PARENT_VSIZE, None);
             if let Err(e) = &ready {
                 log::warn!("accepting no quotes: {e}");
             }
@@ -433,15 +433,18 @@ fn run(
 fn quote(sponsor: &mut Sponsor, request: &QuoteRequest) -> Result<Quote, Error> {
     sponsor.check_request(&request.asset_id, request.vsize)?;
     // or each request would read the node's whole UTXO set while the pool is empty
-    sponsor.check_ready(request.vsize)?;
+    sponsor.check_ready(request.vsize, request.topup.as_ref())?;
     sponsor.quote_request(request)
 }
 
-/// See [`pow::difficulty`]. The highest if we can't count the slots.
+/// See [`pow::difficulty`]: by whichever runs lower, the UTXO slots or the pool's coins. The
+/// highest if we can't count the slots.
 fn pow_difficulty(sponsor: &mut Sponsor, config: &Config) -> u32 {
     let max = config.max_pow_difficulty;
+    let (free, total) = sponsor.free_coins();
+    let coins = pow::difficulty(free, total, max);
     match sponsor.free_slots() {
-        Ok((free, total)) => pow::difficulty(free, total, max),
+        Ok((free, total)) => pow::difficulty(free, total, max).max(coins),
         Err(e) => {
             log::warn!("counting UTXO slots: {e}");
             max
