@@ -27,6 +27,11 @@ use crate::{
 /// after the operation expires (its `MIN_SENDER_RETENTION_GRACE_SECS`, which isn't public).
 pub const MIN_RETENTION_GRACE_SECS: u64 = 24 * 3600;
 
+/// The longest grace a sender's proxy may have. Beyond it, a TX that is never released would hold
+/// a UTXO slot of ours for that long, since our wallet can't fail the transfer before. Not
+/// enforced yet: rgb-lib has no such check.
+pub const MAX_RETENTION_GRACE_SECS: u64 = 2 * MIN_RETENTION_GRACE_SECS;
+
 /// How long after a quote the Fee Sponsor may still submit its package. The broadcast deadline is
 /// always later than [`MIN_RETENTION_GRACE_SECS`]. The hour less leaves time to confirm.
 pub const SUBMIT_WINDOW_SECS: u64 = MIN_RETENTION_GRACE_SECS - 3600;

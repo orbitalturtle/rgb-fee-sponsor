@@ -13,7 +13,8 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report, Service, TopupRequest,
+    Error, MAX_RETENTION_GRACE_SECS, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report,
+    Service, TopupRequest,
     fee_wallet::SETTLE_CONFIRMATIONS,
     pow::{self, Proof},
     pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
@@ -202,6 +203,7 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "accepting_quotes": service.accepting_quotes(),
                 "quote_ttl_secs": terms.quote_ttl_secs.to_string(),
                 "min_retention_grace_secs": MIN_RETENTION_GRACE_SECS.to_string(),
+                "max_retention_grace_secs": MAX_RETENTION_GRACE_SECS.to_string(),
                 "status_retention_secs": terms.keep_secs.to_string(),
                 "pow_difficulty": service.pow_difficulty().to_string(),
                 "max_pow_difficulty": terms.max_pow_difficulty.to_string(),
@@ -511,6 +513,7 @@ mod tests {
         assert_eq!(info["network"], "regtest");
         assert_eq!(info["quote_ttl_secs"], "3600");
         assert_eq!(info["min_retention_grace_secs"], "86400");
+        assert_eq!(info["max_retention_grace_secs"], "172800");
         assert_eq!(info["status_retention_secs"], "604800");
         assert_eq!(info["pow_difficulty"], "8");
         assert_eq!(info["max_pow_difficulty"], "24");

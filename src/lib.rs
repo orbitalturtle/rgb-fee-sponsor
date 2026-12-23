@@ -22,6 +22,6 @@ pub mod validator;
 pub use error::Error;
 pub use service::Service;
 pub use sponsor::{
-    MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report, SUBMIT_WINDOW_SECS, Sponsor, Topup,
-    TopupRequest, TransferState, coin_value,
+    MAX_RETENTION_GRACE_SECS, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report,
+    SUBMIT_WINDOW_SECS, Sponsor, Topup, TopupRequest, TransferState, coin_value,
 };
