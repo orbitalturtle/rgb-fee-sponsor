@@ -864,12 +864,13 @@ impl Sponsor {
                 }
                 let transfer = self.wallet.transfer(&quote.asset_id, id)?;
                 if transfer.as_ref().is_some_and(fee_wallet::is_failed) {
-                    // it can't settle any more (see the README). Our child confirmed and spent its coin
+                    // it confirmed too late, and can't settle any more. Our child, if it was ours,
+                    // spent its coin
                     if let Some(package) = self.quotes[id].package.clone() {
                         self.update(id, |e| e.package = None)?;
                         self.pool.spent(&package.coin);
                     }
-                    return Ok(None);
+                    return Ok(Some(TransferState::Failed));
                 }
                 if !transfer.is_some_and(|t| fee_wallet::is_settled(&t)) {
                     return Ok(None);
