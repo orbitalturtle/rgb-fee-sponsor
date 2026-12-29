@@ -1669,11 +1669,12 @@ fn refused_package_holds_no_coin() {
         .send_end(sender.online, signed.to_string())
         .unwrap();
 
-    wait_for("package refused", || {
-        w.bob.refresh();
-        let errors = w.sponsor.tick().unwrap();
-        errors.contains_key(&quote.quote_id)
-    });
+    // it can never be valid, so the transfer ends rather than counting against a coin
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert_eq!(
+        state,
+        TransferState::Unpaid("the parent's scripts fail".to_string())
+    );
     assert_eq!(w.drain_pool().len(), 3);
 }
 

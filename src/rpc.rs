@@ -126,6 +126,19 @@ impl BitcoindRpc {
         Ok(())
     }
 
+    /// Whether a `submitpackage` reply refused `tx` because a script of it fails, e.g. an invalid
+    /// signature: it never becomes valid.
+    pub fn script_fails(reply: &str, tx: &Transaction) -> bool {
+        let Ok(reply) = serde_json::from_str::<Value>(reply) else {
+            return false;
+        };
+        let wtxid = tx.compute_wtxid().to_string();
+        // "mandatory-script-verify-flag-failed" and the like, which newer nodes rename
+        reply["tx-results"][wtxid]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("script-verify-flag"))
+    }
+
     pub fn send_raw_transaction(&self, tx: &Transaction) -> Result<(), Error> {
         self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
         Ok(())

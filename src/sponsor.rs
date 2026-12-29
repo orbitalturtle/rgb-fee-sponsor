@@ -1118,7 +1118,14 @@ impl Sponsor {
                 parent_txid: parent.compute_txid(),
                 child_txid,
             }),
-            // e.g. because of an invalid signature: until the next pass, others can use the coin
+            // the sender's signature or witness is invalid: it pays no fee and never will
+            Err(Error::Refused(reply)) if BitcoindRpc::script_fails(&reply, parent) => {
+                let state = self.resolve_package(id)?;
+                Ok(state.unwrap_or(TransferState::Unpaid(
+                    "the parent's scripts fail".to_string(),
+                )))
+            }
+            // until the next pass, others can use the coin
             Err(e @ Error::Refused(_)) => self.resolve_package(id)?.ok_or(e),
             Err(e) => Err(e),
         }
