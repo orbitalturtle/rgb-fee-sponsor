@@ -1013,14 +1013,18 @@ impl Sponsor {
         };
         let max_fee_rate = package.max_fee_rate(entry.quote.topup.as_ref());
         let fee_rate = self.pricing.fee_rate.min(max_fee_rate);
-        // once our wallet has given up on the transfer, we would pay more for nothing
-        if fee_rate > last.fee_rate && !self.has_failed(id)? {
+        // past the deadline the parent may confirm too late, and once our wallet has given up on the
+        // transfer, we would pay more for nothing
+        let too_late = now() > entry.submit_by;
+        if fee_rate > last.fee_rate && !too_late && !self.has_failed(id)? {
             return self.submit_child(id, fee_rate).map(submitted);
         }
         let last_txid = last.tx.compute_txid();
         match (parent, live) {
             // the last raise may not have reached the node
             (_, Some((txid, _))) if txid == last_txid => Ok(submitted(txid)),
+            // we submit nothing past the deadline
+            _ if too_late => Ok(None),
             // paid for by somebody else's child, if it has one: after a reorg it may have none
             (Some(_), None) if self.bitcoind_rpc.has_child_in_mempool(&parent_txid)? => Ok(None),
             _ => {

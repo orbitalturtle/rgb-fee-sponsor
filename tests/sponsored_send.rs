@@ -1533,6 +1533,28 @@ fn dropped_package_expires_once_too_late() {
     assert!(w.sponsor.status(&quote.quote_id).is_err());
 }
 
+#[test]
+fn fee_is_not_raised_past_the_deadline() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_times(node(), 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, txid) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let child = child_of(&state);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+    // the parent may confirm too late, and the transfer fail
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), child);
+    assert!(in_mempool(&txid) && in_mempool(&child));
+}
+
 /// The pool coin that the child of `state` spends.
 fn coin_of(state: &TransferState, parent: Txid) -> OutPoint {
     let child = match state {
