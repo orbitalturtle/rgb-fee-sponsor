@@ -461,9 +461,9 @@ impl Sponsor {
     pub fn forget_finished(&mut self, keep_secs: u64) {
         let now = now();
         self.quotes.retain(|_, e| {
-            // until the top-up sent on its own confirms, since it holds a coin, and until a top-up we
-            // owe is sent
-            let holds_coin = matches!(e.topup_sent, Some((_, Some(_))));
+            // until the top-up sent on its own confirms, or an expired package can't, since they hold a
+            // coin, and until a top-up we owe is sent
+            let holds_coin = matches!(e.topup_sent, Some((_, Some(_)))) || e.package.is_some();
             holds_coin
                 || owes_topup(e)
                 || e.finished_at
@@ -889,11 +889,40 @@ impl Sponsor {
                 }
                 Ok(None)
             }
-            TransferState::Failed
-            | TransferState::Expired
-            | TransferState::Unpaid(_)
-            | TransferState::Settled { .. } => Ok(None),
+            TransferState::Expired => self.watch_expired(id).map(|()| None),
+            TransferState::Failed | TransferState::Unpaid(_) | TransferState::Settled { .. } => {
+                Ok(None)
+            }
         }
+    }
+
+    /// Free the coin of a package that expired once an old copy of it can't confirm any more, or
+    /// count it spent if one did.
+    fn watch_expired(&mut self, id: &str) -> Result<(), Error> {
+        let Some(package) = self.quotes[id].package.clone() else {
+            return Ok(());
+        };
+        let parent_txid = package.parent.compute_txid();
+        // the parent first: once it has confirmed, so has our child if it paid for it
+        let parent = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
+        let ours = self.live_child(&package)?;
+        let spent = matches!(ours, Some((_, 1..)));
+        // somebody else's child paid for the parent, or its inputs went elsewhere
+        let free = !spent
+            && (parent.is_some_and(|c| c > 0)
+                || self
+                    .bitcoind_rpc
+                    .double_spent_input(&package.parent)?
+                    .is_some());
+        if spent || free {
+            self.update(id, |e| e.package = None)?;
+        }
+        if spent {
+            self.pool.spent(&package.coin);
+        } else if free {
+            self.pool.release(&package.coin);
+        }
+        Ok(())
     }
 
     /// Find out what became of a package whose submission failed: submitted if the node has its
@@ -967,10 +996,9 @@ impl Sponsor {
                 return Ok(None);
             }
             // too late to submit it again: the others may have failed the transfer. Its coin stays
-            // reserved, since an old copy of the package may still confirm
+            // reserved, since an old copy of the package may still confirm (see `watch_expired`)
             if now() > entry.submit_by {
                 self.update(id, |e| {
-                    e.package = None;
                     e.progress = Progress::Dropped;
                     e.set_state(TransferState::Expired);
                 })?;
@@ -1051,10 +1079,10 @@ impl Sponsor {
                 };
                 // too late to submit it again: the others may have failed the transfer, as when nodes
                 // drop a package (see `follow`)
-                // Our child's coin stays reserved: an old copy of the package may still confirm.
+                // Our child's coin stays reserved: an old copy of the package may still confirm (see
+                // `watch_expired`).
                 if spent.is_none() && now() > self.quotes[id].submit_by {
                     self.update(id, |e| {
-                        e.package = None;
                         e.progress = Progress::Dropped;
                     })?;
                     return Ok(Some(TransferState::Expired));

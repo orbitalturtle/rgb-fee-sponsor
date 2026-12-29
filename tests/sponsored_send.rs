@@ -1522,6 +1522,15 @@ fn dropped_package_expires_once_too_late() {
     );
     // an old copy of the package may still confirm
     assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_ok());
+
+    // and here does: its coin is spent, and the transfer forgotten
+    dropped.store(false, Ordering::SeqCst);
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_err());
 }
 
 /// The pool coin that the child of `state` spends.
