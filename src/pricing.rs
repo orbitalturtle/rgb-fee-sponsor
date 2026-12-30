@@ -15,6 +15,9 @@ pub const TOPUP_VSIZE: u64 = 43;
 /// That TX needs its own pool input and change output, about 154 vB in all.
 pub const TOPUP_TX_VSIZE: u64 = 160;
 
+/// Upper bound on the TX that sends a pool coin back to the pool: one P2WPKH input and output.
+pub const RECLAIM_VSIZE: u64 = 112;
+
 /// The largest version 3 (TRUC) transaction that nodes relay, in vbytes.
 pub const TRUC_MAX_VSIZE: u64 = 10_000;
 

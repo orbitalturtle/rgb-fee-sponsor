@@ -1,6 +1,7 @@
 //! The database: quotes, the packages that pay for them and the pool's split. SQLite, in one file.
 //!
-//! Everything is saved before it counts: a TX that isn't in here has never been sent.
+//! Everything is saved before it counts: a TX that isn't in here has never been sent. Except the one
+//! that takes an expired package's coin back: the package keeps that coin reserved.
 
 use std::path::Path;
 

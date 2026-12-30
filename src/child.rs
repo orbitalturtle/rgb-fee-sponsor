@@ -1,5 +1,5 @@
 //! The child: spends the parent's P2A output and one pool UTXO, and pays for the whole package and
-//! any top-up for the sender. Also the TX that sends a top-up on its own.
+//! any top-up for the sender. Also the TXs that send a top-up on its own, or a coin back to the pool.
 
 use rgb_lib::bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, absolute::LockTime,
@@ -65,13 +65,32 @@ pub fn build_topup(
     topup: &TxOut,
     fee: Amount,
 ) -> Result<Transaction, Error> {
+    spend_coin(coin, pool, Some(topup), fee)
+}
+
+/// Sends `coin` back to the pool, paying `fee`: once that confirms, no child that spends it can.
+pub fn build_reclaim(coin: &Coin, pool: &Pool, fee: Amount) -> Result<Transaction, Error> {
+    spend_coin(coin, pool, None, fee)
+}
+
+/// A signed TX that spends only `coin`: on `payment` if any, and the change goes back to the pool.
+fn spend_coin(
+    coin: &Coin,
+    pool: &Pool,
+    payment: Option<&TxOut>,
+    fee: Amount,
+) -> Result<Transaction, Error> {
     let pool_script = pool.address().script_pubkey();
     let change = coin
         .value
         .checked_sub(fee)
-        .and_then(|c| c.checked_sub(topup.value))
+        .and_then(|c| c.checked_sub(payment.map_or(Amount::ZERO, |p| p.value)))
         .filter(|c| *c >= pool_script.minimal_non_dust())
-        .ok_or_else(|| Error::Child(format!("coin of {} cannot send the top-up", coin.value)))?;
+        .ok_or_else(|| Error::Child(format!("coin of {} is too small", coin.value)))?;
+    let change = TxOut {
+        value: change,
+        script_pubkey: pool_script,
+    };
     let mut tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -80,13 +99,7 @@ pub fn build_topup(
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             ..Default::default()
         }],
-        output: vec![
-            topup.clone(),
-            TxOut {
-                value: change,
-                script_pubkey: pool_script,
-            },
-        ],
+        output: payment.cloned().into_iter().chain([change]).collect(),
     };
     tx.input[0].witness = pool.sign(&tx, 0, coin);
     Ok(tx)
@@ -99,7 +112,7 @@ mod tests {
     use super::*;
     use crate::{
         pool::Target,
-        pricing::{CHILD_VSIZE, TOPUP_TX_VSIZE, TOPUP_VSIZE},
+        pricing::{CHILD_VSIZE, RECLAIM_VSIZE, TOPUP_TX_VSIZE, TOPUP_VSIZE},
     };
 
     #[test]
@@ -148,5 +161,11 @@ mod tests {
         assert_eq!(tx.output[0], topup);
         assert_eq!(tx.output[1].value, Amount::from_sat(6_600));
         assert!(tx.vsize() as u64 <= TOPUP_TX_VSIZE);
+
+        let tx = build_reclaim(&coin, &pool, Amount::from_sat(200)).unwrap();
+        assert_eq!(tx.output.len(), 1);
+        assert_eq!(tx.output[0].value, Amount::from_sat(9_800));
+        assert!(tx.vsize() as u64 <= RECLAIM_VSIZE);
+        assert!(build_reclaim(&coin, &pool, Amount::from_sat(9_900)).is_err());
     }
 }

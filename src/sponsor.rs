@@ -15,10 +15,10 @@ use rgb_lib::{
 
 use crate::{
     Error,
-    child::{build_child, build_topup},
+    child::{build_child, build_reclaim, build_topup},
     fee_wallet::{self, FeeWallet},
     pool::{Coin, Pool},
-    pricing::{CHILD_VSIZE, Pricing, TOPUP_TX_VSIZE, TOPUP_VSIZE, package_sats},
+    pricing::{CHILD_VSIZE, Pricing, RECLAIM_VSIZE, TOPUP_TX_VSIZE, TOPUP_VSIZE, package_sats},
     rpc::BitcoindRpc,
     store::Store,
     validator::{Reject, check_parent},
@@ -36,6 +36,10 @@ pub const MAX_RETENTION_GRACE_SECS: u64 = 2 * MIN_RETENTION_GRACE_SECS;
 /// How long after a quote the Fee Sponsor may still submit its package. The broadcast deadline is
 /// always later than [`MIN_RETENTION_GRACE_SECS`]. The hour less leaves time to confirm.
 pub const SUBMIT_WINDOW_SECS: u64 = MIN_RETENTION_GRACE_SECS - 3600;
+
+/// How long after the deadline to submit a package we take its coin back: the earliest that others
+/// may fail the transfer (see [`SUBMIT_WINDOW_SECS`]).
+const RECLAIM_DELAY_SECS: u64 = 3600;
 
 /// What a child leaves of its coin, above the dust limit.
 const MIN_CHANGE_SATS: u64 = 1_000;
@@ -974,38 +978,68 @@ impl Sponsor {
         }
     }
 
-    /// Free the coin of a package that expired once an old copy of it can't confirm any more, or
-    /// count it spent if one did.
+    /// Get back the coin of a package that expired, though an old copy of it may still confirm:
+    /// free it once none can, or send it back to the pool ourselves, so that none can.
     fn watch_expired(&mut self, id: &str) -> Result<(), Error> {
-        let Some(package) = self.quotes[id].package.clone() else {
+        let entry = &self.quotes[id];
+        let Some(package) = entry.package.clone() else {
             return Ok(());
         };
+        let coin = package.coin;
+        let reclaim_at = entry.submit_by.saturating_add(RECLAIM_DELAY_SECS);
+        // the coin and the parent first: once they are spent or confirmed, so has our child if it
+        // did it
+        let spent = self.bitcoind_rpc.is_spent_in_chain(&coin.outpoint)?;
         let parent_txid = package.parent.compute_txid();
-        // the parent first: once it has confirmed, so has our child if it paid for it
         let parent = self.bitcoind_rpc.tx_confirmations(&parent_txid)?;
         let ours = self.live_child(&package)?;
-        let spent = matches!(ours, Some((_, 1..)));
-        let paid_sats = match ours {
-            Some((txid, 1..)) => package.fee_sats(&txid),
-            _ => None,
-        };
-        // somebody else's child paid for the parent, or its inputs went elsewhere
-        let free = !spent
-            && (parent.is_some_and(|c| c > 0)
-                || self
-                    .bitcoind_rpc
-                    .double_spent_input(&package.parent)?
-                    .is_some());
-        if spent || free {
+        // by our child, or by the TX that sends it back
+        if spent {
+            let paid_sats = ours.and_then(|(txid, _)| package.fee_sats(&txid));
             self.update(id, |e| {
                 e.package = None;
                 e.paid_sats = paid_sats;
             })?;
+            self.pool.spent(&coin);
+            return Ok(());
         }
-        if spent {
-            self.pool.spent(&package.coin);
-        } else if free {
-            self.pool.release(&package.coin);
+        // it may still get the transfer through
+        if ours.is_some() {
+            return Ok(());
+        }
+        // already on its way back to the pool? Then it isn't free before that confirms
+        let unspent = self.bitcoind_rpc.get_tx_out(&coin.outpoint)?.is_some();
+        // somebody else's child paid for the parent, or its inputs went elsewhere
+        if unspent
+            && (parent.is_some_and(|c| c > 0)
+                || self
+                    .bitcoind_rpc
+                    .double_spent_input(&package.parent)?
+                    .is_some())
+        {
+            self.update(id, |e| e.package = None)?;
+            self.pool.release(&coin);
+            return Ok(());
+        }
+        if now() <= reclaim_at {
+            return Ok(());
+        }
+        let fee_rate = self.pricing.fee_rate.min(self.pricing.max_fee_rate);
+        let fee = Amount::from_sat(fee_rate.saturating_mul(RECLAIM_VSIZE));
+        let Ok(tx) = build_reclaim(&coin, &self.pool, fee) else {
+            // not worth it until fees drop
+            return Ok(());
+        };
+        // not saved: the coin stays reserved with its package, and the next pass, also after a
+        // restart, makes the same TX again
+        let sent = self.bitcoind_rpc.send_raw_transaction(&tx);
+        if unspent {
+            log::info!("reclaiming the coin of expired quote {id}");
+            return sent;
+        }
+        // to raise the fee. The node refuses it if the last one pays as much
+        if let Err(e) = sent {
+            log::debug!("raising the fee to reclaim the coin of quote {id}: {e}");
         }
         Ok(())
     }
