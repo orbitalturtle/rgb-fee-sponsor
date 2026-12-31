@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start or stop the regtest stack the integration tests use.
+# Start or stop the regtest stack the integration tests use, or fund an address and mine on it.
 set -euo pipefail
 
 COMPOSE="docker compose -f $(dirname "$0")/tests/regtest/compose.yaml"
@@ -39,8 +39,17 @@ case "${1:-}" in
     stop)
         $COMPOSE down -v
         ;;
+    fund)
+        # send BTC from the miner wallet, then mine it into a block
+        [ $# -eq 3 ] || { echo "usage: $0 fund <address> <btc>" >&2; exit 1; }
+        $BCLI -rpcwallet=miner sendtoaddress "$2" "$3"
+        $BCLI -rpcwallet=miner -generate 1 >/dev/null
+        ;;
+    mine)
+        $BCLI -rpcwallet=miner -generate "${2:-1}" >/dev/null
+        ;;
     *)
-        echo "usage: $0 start|stop" >&2
+        echo "usage: $0 start|stop|fund <address> <btc>|mine [blocks]" >&2
         exit 1
         ;;
 esac

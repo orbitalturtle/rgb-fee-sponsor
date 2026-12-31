@@ -46,6 +46,7 @@ pub struct Coin {
 }
 
 pub struct Pool {
+    network: Network,
     secret: SecretKey,
     public: CompressedPublicKey,
     address: Address,
@@ -60,17 +61,28 @@ pub struct Pool {
     fan_out: Option<FanOut>,
 }
 
-struct FanOut {
-    inputs: Vec<Coin>,
-    /// coins of the target value it makes
-    coins: usize,
-    /// sat/vB it pays
-    fee_rate: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FanOut {
+    pub inputs: Vec<Coin>,
+    /// coins of the target value the first version makes
+    pub coins: usize,
     /// each replaces the one before. The node may not have accepted the last one
-    txids: Vec<Txid>,
+    pub versions: Vec<Split>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Split {
+    pub txid: Txid,
+    /// sat/vB it pays
+    pub fee_rate: u64,
 }
 
 impl Pool {
+    /// The network its coins are on.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
     /// A pool whose key is derived from `seed` (PoC: the service will use the enclave signer).
     pub fn from_seed(seed: &[u8], network: Network, target: Target) -> Self {
         let secret = SecretKey::from_slice(sha256::Hash::hash(seed).as_byte_array())
@@ -82,6 +94,7 @@ impl Pool {
         .expect("compressed");
         let address = Address::p2wpkh(&public, network);
         Self {
+            network,
             secret,
             public,
             address,
@@ -239,17 +252,22 @@ impl Pool {
         fee_rate: u64,
     ) -> Result<Option<Txid>, Error> {
         if let Some(last) = &self.fan_out {
-            let mut confirmations = None;
-            for txid in &last.txids {
-                confirmations = confirmations.max(bitcoind_rpc.tx_confirmations(txid)?);
+            // the version the node has: at most one, since they replace each other
+            let mut live = None;
+            for split in &last.versions {
+                if let Some(confirmations) = bitcoind_rpc.tx_confirmations(&split.txid)? {
+                    live = Some((split.fee_rate, confirmations));
+                }
             }
-            match confirmations {
-                Some(0) => return self.raise_fan_out(bitcoind_rpc, fee_rate),
-                Some(_) => {}
+            match live {
+                Some((paid, 0)) if fee_rate > paid => {
+                    return self.raise_fan_out(bitcoind_rpc, fee_rate);
+                }
+                Some((_, 0)) => return Ok(None),
+                Some(_) => self.fan_out = None,
                 // the node refused or dropped it: its inputs are free again
                 None => self.free_fan_out(),
             }
-            self.fan_out = None;
         }
         self.list(bitcoind_rpc)?;
         let free: Vec<Coin> = self.free().collect();
@@ -257,13 +275,14 @@ impl Pool {
             return Ok(None);
         };
         let txid = tx.compute_txid();
-        self.reserved.extend(inputs.iter().map(|c| c.outpoint));
-        self.fan_out = Some(FanOut {
+        let fan_out = FanOut {
             inputs,
             coins,
-            fee_rate,
-            txids: vec![txid],
-        });
+            versions: vec![Split { txid, fee_rate }],
+        };
+        self.reserved
+            .extend(fan_out.inputs.iter().map(|c| c.outpoint));
+        self.fan_out = Some(fan_out);
         if let Err(e) = bitcoind_rpc.send_raw_transaction(&tx) {
             // if we can't tell whether the node took it, the next refill finds out
             if let Ok(None) = bitcoind_rpc.tx_confirmations(&txid) {
@@ -302,28 +321,24 @@ impl Pool {
         (coins > split.iter().count()).then_some((inputs, tx, coins))
     }
 
-    /// Replace a fan-out that waits for a block with one that pays `fee_rate`, if that is more.
+    /// Replace a fan-out that waits for a block with one that pays `fee_rate`.
     fn raise_fan_out(
         &mut self,
         bitcoind_rpc: &BitcoindRpc,
         fee_rate: u64,
     ) -> Result<Option<Txid>, Error> {
-        let last = self.fan_out.as_ref().expect("waiting");
-        if fee_rate <= last.fee_rate {
-            return Ok(None);
-        }
+        let mut last = self.fan_out.clone().expect("waiting");
         // it may make fewer coins, to pay the higher fee
         let Some((tx, _)) = self.fan_out_tx(&last.inputs, last.coins, fee_rate) else {
             return Ok(None);
         };
         let txid = tx.compute_txid();
-        let last = self.fan_out.as_mut().expect("waiting");
-        if !last.txids.contains(&txid) {
-            last.txids.push(txid);
+        if !last.versions.iter().any(|v| v.txid == txid) {
+            last.versions.push(Split { txid, fee_rate });
+            self.fan_out = Some(last);
         }
         // on an error, e.g. because it doesn't pay enough more, the next refill tries again
         bitcoind_rpc.send_raw_transaction(&tx)?;
-        last.fee_rate = fee_rate;
         Ok(Some(txid))
     }
 
