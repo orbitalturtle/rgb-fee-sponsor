@@ -19,6 +19,14 @@ pub enum Error {
     UnknownQuote(String),
     #[error("the quote's {0} does not match its invoice")]
     QuoteMismatch(&'static str),
+    #[error("invalid top-up {field}: {reason}")]
+    InvalidTopup { field: &'static str, reason: String },
+    #[error("proof of work below difficulty {difficulty}, or out of time")]
+    InvalidPow { difficulty: u32 },
+    #[error("client_ref already used for another request")]
+    ClientRefMismatch,
+    #[error("quote {0} has a payment, so it can't be cancelled")]
+    QuoteInUse(String),
     #[error("child: {0}")]
     Child(String),
     #[error("accepted a payment to invoice {0:?}, which has no quote")]

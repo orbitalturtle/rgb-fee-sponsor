@@ -60,9 +60,19 @@ impl BitcoindRpc {
 
     /// The output if it is unspent, counting the mempool.
     pub fn get_tx_out(&self, outpoint: &OutPoint) -> Result<Option<TxOutInfo>, Error> {
+        self.tx_out(outpoint, true)
+    }
+
+    /// Like `get_tx_out`, but as if the mempool were empty: an output a TX in the mempool spends
+    /// is still there.
+    pub fn get_tx_out_in_chain(&self, outpoint: &OutPoint) -> Result<Option<TxOutInfo>, Error> {
+        self.tx_out(outpoint, false)
+    }
+
+    fn tx_out(&self, outpoint: &OutPoint, mempool: bool) -> Result<Option<TxOutInfo>, Error> {
         let res = self.call(
             "gettxout",
-            json!([outpoint.txid.to_string(), outpoint.vout, true]),
+            json!([outpoint.txid.to_string(), outpoint.vout, mempool]),
         )?;
         if res.is_null() {
             return Ok(None);
@@ -71,6 +81,15 @@ impl BitcoindRpc {
             value: btc_to_amount(&res["value"])?,
             confirmations: res["confirmations"].as_u64().unwrap_or(0),
         }))
+    }
+
+    /// Whether a TX in the mempool spends an output of `txid`, which is in the mempool too.
+    pub fn has_child_in_mempool(&self, txid: &Txid) -> Result<bool, Error> {
+        match self.call("getmempoolentry", json!([txid.to_string()])) {
+            Ok(entry) => Ok(entry["descendantcount"].as_u64().unwrap_or(1) > 1),
+            Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The first input of `tx` that another TX has spent in a block, so that `tx` can't confirm any
@@ -107,6 +126,19 @@ impl BitcoindRpc {
         Ok(())
     }
 
+    /// Whether a `submitpackage` reply refused `tx` because a script of it fails, e.g. an invalid
+    /// signature: it never becomes valid.
+    pub fn script_fails(reply: &str, tx: &Transaction) -> bool {
+        let Ok(reply) = serde_json::from_str::<Value>(reply) else {
+            return false;
+        };
+        let wtxid = tx.compute_wtxid().to_string();
+        // "mandatory-script-verify-flag-failed" and the like, which newer nodes rename
+        reply["tx-results"][wtxid]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("script-verify-flag"))
+    }
+
     pub fn send_raw_transaction(&self, tx: &Transaction) -> Result<(), Error> {
         self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
         Ok(())
@@ -119,7 +151,19 @@ impl BitcoindRpc {
         // may finish reading between the two calls
         let loaded = self.call("getmempoolinfo", json!([]))?["loaded"].as_bool();
         match self.call("getrawtransaction", json!([txid.to_string(), true])) {
-            Ok(res) => Ok(Some(res["confirmations"].as_u64().unwrap_or(0))),
+            Ok(res) => match res["confirmations"].as_u64() {
+                Some(c) if c > 0 => Ok(Some(c)),
+                // with a TX index, a TX in a block that a reorg took out is still found
+                _ if res["blockhash"].is_string() => {
+                    let entry = self.call("getmempoolentry", json!([txid.to_string()]));
+                    match entry {
+                        Ok(_) => Ok(Some(0)),
+                        Err(Error::Rpc(e)) if e.contains("\"code\":-5,") => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Ok(Some(0)),
+            },
             Err(Error::Rpc(e)) if e.contains("\"code\":-5,") && !e.contains("being indexed") => {
                 match loaded {
                     Some(false) => Err(Error::Rpc("the mempool is still loading".to_string())),

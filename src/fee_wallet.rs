@@ -17,8 +17,8 @@ use crate::{Error, validator::Received};
 /// ours, and it accepts payments until then.
 const EXPIRY_MARGIN_SECS: u64 = 300;
 
-/// Confirmations the fee allocation needs before it counts as settled.
-const MIN_CONFIRMATIONS: u8 = 1;
+/// Confirmations the fee allocation needs before it counts as settled, and the transfer with it.
+pub const SETTLE_CONFIRMATIONS: u8 = 1;
 
 pub struct FeeWallet {
     wallet: Wallet,
@@ -75,7 +75,7 @@ impl FeeWallet {
             ReceiveAmountPolicy::AtLeast,
             expiration_timestamp,
             self.transport_endpoints.clone(),
-            MIN_CONFIRMATIONS,
+            SETTLE_CONFIRMATIONS,
             None,
             None,
         )?)
@@ -218,6 +218,24 @@ impl FeeWallet {
 
     pub fn wallet(&self) -> &Wallet {
         &self.wallet
+    }
+
+    /// The UTXO slots free for new invoices, and how many there are in all. As rgb-lib counts
+    /// them for a blind receive: a UTXO takes invoices until it holds `max_allocations_per_utxo`.
+    /// It also skips UTXOs with an outgoing transfer under way, which we never have.
+    pub fn free_slots(&mut self) -> Result<(u64, u64), Error> {
+        let per_utxo = u64::from(self.wallet.get_wallet_data().max_allocations_per_utxo);
+        let unspents = self.wallet.list_unspents(None, false, true)?;
+        let colored = unspents
+            .iter()
+            .filter(|u| u.utxo.colorable && u.utxo.exists);
+        let (mut free, mut total) = (0, 0);
+        for unspent in colored {
+            let taken = unspent.rgb_allocations.len() as u64 + u64::from(unspent.pending_blinded);
+            free += per_utxo.saturating_sub(taken);
+            total += per_utxo;
+        }
+        Ok((free, total))
     }
 }
 

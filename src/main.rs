@@ -14,16 +14,17 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    SUBMIT_WINDOW_SECS, Service, Sponsor, api, coin_value,
+    SUBMIT_WINDOW_SECS, Service, Sponsor, Topup, api, coin_value,
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
+    pow::POW_WINDOW_SECS,
     pricing::{MIN_PARENT_VSIZE, Pricing},
     rpc::BitcoindRpc,
     service::Config,
 };
 use rgb_lib::{
     AssetSchema, BitcoinNetwork,
-    bitcoin::{Amount, Network},
+    bitcoin::{Amount, Network, ScriptBuf},
     keys::{Keys, WitnessVersion, generate_keys, restore_keys},
     wallet::{DatabaseType, IndexerConfig, OnlineOptions, SinglesigKeys, Wallet, WalletData},
 };
@@ -62,6 +63,9 @@ struct Settings {
     quote_ttl_secs: u64,
     #[serde(default = "default_poll_secs")]
     poll_secs: u64,
+    /// the proof of work quotes need once the UTXO slots run out, in leading zero bits
+    #[serde(default = "default_max_pow_difficulty")]
+    max_pow_difficulty: u32,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +83,8 @@ struct PricingSettings {
     max_fee_rate: u64,
     units_per_sat: (u64, u64),
     max_parent_vsize: u64,
+    #[serde(default)]
+    max_topup_sats: u64,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +122,10 @@ fn default_poll_secs() -> u64 {
     10
 }
 
+fn default_max_pow_difficulty() -> u32 {
+    Config::default().max_pow_difficulty
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -144,6 +154,7 @@ fn run(path: &Path) -> Result<()> {
         .map_err(|e| format!("can't serve at {}: {e}", settings.listen))?;
     let config = Config {
         poll: Duration::from_secs(settings.poll_secs),
+        max_pow_difficulty: settings.max_pow_difficulty,
         ..Default::default()
     };
     let sponsor = sponsor(&settings)?;
@@ -204,8 +215,13 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
     if pricing.max_parent_vsize < MIN_PARENT_VSIZE {
         return Err(format!("max_parent_vsize must be at least {MIN_PARENT_VSIZE}").into());
     }
-    // enough for the largest parent at the highest fee rate, as quoted
-    let needed = coin_value(pricing.max_fee_rate, pricing.max_parent_vsize);
+    // enough for the largest parent and top-up at the highest fee rate, as quoted
+    let largest_topup = Topup {
+        sats: pricing.max_topup_sats,
+        script_pubkey: ScriptBuf::new(),
+    };
+    let topup = (pricing.max_topup_sats > 0).then_some(&largest_topup);
+    let needed = coin_value(pricing.max_fee_rate, pricing.max_parent_vsize, topup);
     if settings.pool.coins == 0 || settings.pool.coin_sats < needed.to_sat() {
         return Err(format!(
             "the pool needs coins of at least {} sats, for max_parent_vsize at max_fee_rate",
@@ -216,9 +232,14 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
     if settings.poll_secs == 0 {
         return Err("poll_secs must be at least 1".into());
     }
-    // a quote paid at the last moment still needs time to be acked, released and submitted
-    if !(1..=MAX_QUOTE_TTL_SECS).contains(&settings.quote_ttl_secs) {
-        return Err(format!("quote_ttl_secs must be between 1 and {MAX_QUOTE_TTL_SECS}").into());
+    // a quote paid at the last moment still needs time to be acked, released and submitted, and it
+    // must outlive a proof of work, or one proof would buy a quote after another. A proof is good
+    // from POW_WINDOW_SECS before its timestamp to POW_WINDOW_SECS after
+    let min_ttl = 2 * POW_WINDOW_SECS;
+    if !(min_ttl..=MAX_QUOTE_TTL_SECS).contains(&settings.quote_ttl_secs) {
+        return Err(
+            format!("quote_ttl_secs must be between {min_ttl} and {MAX_QUOTE_TTL_SECS}").into(),
+        );
     }
     let node = &settings.bitcoind;
     let node = BitcoindRpc::new(&node.url, &node.user, &node.password);
@@ -249,6 +270,7 @@ fn sponsor(settings: &Settings) -> Result<Sponsor> {
             max_fee_rate: pricing.max_fee_rate,
             units_per_sat: pricing.units_per_sat,
             max_parent_vsize: pricing.max_parent_vsize,
+            max_topup_sats: pricing.max_topup_sats,
         },
         settings.quote_ttl_secs,
         SUBMIT_WINDOW_SECS,

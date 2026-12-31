@@ -6,6 +6,15 @@ use crate::Error;
 /// output come to about 151 vB.
 pub const CHILD_VSIZE: u64 = 160;
 
+/// What a top-up adds to our child in the normal case, where the child pays the parent's fee and
+/// also sends the sender the top-up: one more output, P2TR, the largest single-key kind.
+pub const TOPUP_VSIZE: u64 = 43;
+
+/// The fallback, in case somebody else's child gets the parent mined instead of ours: our child,
+/// and the top-up output on it, can then never confirm, so we send the top-up in a TX of its own.
+/// That TX needs its own pool input and change output, about 154 vB in all.
+pub const TOPUP_TX_VSIZE: u64 = 160;
+
 /// The largest version 3 (TRUC) transaction that nodes relay, in vbytes.
 pub const TRUC_MAX_VSIZE: u64 = 10_000;
 
@@ -18,13 +27,15 @@ pub const MIN_PARENT_VSIZE: u64 = 65;
 pub struct Pricing {
     /// the market's fee rate in sat/vB
     pub fee_rate: u64,
-    /// the most we pay in sat/vB, for a package quoted when the market was lower. Limits what a fee
-    /// spike can cost us. No new quotes above it
+    /// no new quotes while the market is above this, in sat/vB. Coins are sized to raise the fee
+    /// this far, but a package already paid for is raised as far as its coin goes
     pub max_fee_rate: u64,
     /// asset units per sat, as a fraction
     pub units_per_sat: (u64, u64),
     /// largest parent to quote for, in vbytes; `TRUC_MAX_VSIZE` applies if this is higher
     pub max_parent_vsize: u64,
+    /// the most sats we send a sender with a quote, 0 for none
+    pub max_topup_sats: u64,
 }
 
 impl Pricing {
@@ -53,24 +64,23 @@ impl Pricing {
         Ok(())
     }
 
-    /// The fee rate a package pays now, in sat/vB.
-    pub fn paid_fee_rate(&self) -> u64 {
-        self.fee_rate.min(self.max_fee_rate)
-    }
-
-    /// The fee in the asset for a parent of `parent_vsize`, rounded up. Capped at `u64::MAX`, more
-    /// than anybody can pay, rather than wrapping around to a small fee.
-    pub fn asset_fee(&self, parent_vsize: u64) -> u64 {
+    /// The fee in the asset for a parent of `parent_vsize` and a top-up of `topup_sats`, rounded
+    /// up. Capped at `u64::MAX`, more than anybody can pay, rather than wrapping around to a small
+    /// fee.
+    pub fn asset_fee(&self, parent_vsize: u64, topup_sats: Option<u64>) -> u64 {
         let (num, den) = self.units_per_sat;
-        let fee = (u128::from(package_sats(self.fee_rate, parent_vsize)) * u128::from(num))
-            .div_ceil(u128::from(den));
+        let sats = package_sats(self.fee_rate, parent_vsize, topup_sats.is_some())
+            .saturating_add(topup_sats.unwrap_or(0));
+        let fee = (u128::from(sats) * u128::from(num)).div_ceil(u128::from(den));
         u64::try_from(fee).unwrap_or(u64::MAX)
     }
 }
 
-/// Sats the child pays for a parent of `parent_vsize`, since the parent pays none.
-pub fn package_sats(fee_rate: u64, parent_vsize: u64) -> u64 {
-    fee_rate.saturating_mul(parent_vsize.saturating_add(CHILD_VSIZE))
+/// Fee in sats the child pays for a parent of `parent_vsize`, since the parent pays none. With a
+/// top-up the child is larger.
+pub fn package_sats(fee_rate: u64, parent_vsize: u64, topup: bool) -> u64 {
+    let child_vsize = CHILD_VSIZE + if topup { TOPUP_VSIZE } else { 0 };
+    fee_rate.saturating_mul(parent_vsize.saturating_add(child_vsize))
 }
 
 #[cfg(test)]
@@ -84,17 +94,21 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 3),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
-        assert_eq!(package_sats(p.fee_rate, 200), 720);
-        assert_eq!(p.asset_fee(200), 240);
-        assert_eq!(p.asset_fee(201), 241);
+        assert_eq!(package_sats(p.fee_rate, 200, false), 720);
+        assert_eq!(p.asset_fee(200, None), 240);
+        assert_eq!(p.asset_fee(201, None), 241);
+        // a top-up adds its sats and its output
+        assert_eq!(package_sats(p.fee_rate, 200, true), 806);
+        assert_eq!(p.asset_fee(200, Some(3_000)), 1_269);
 
         // an asset with many decimals
         let mut p = p;
         p.units_per_sat = (u64::MAX / 100, 1);
-        assert_eq!(p.asset_fee(200), u64::MAX);
+        assert_eq!(p.asset_fee(200, None), u64::MAX);
         p.units_per_sat = (u64::MAX, u64::MAX);
-        assert_eq!(p.asset_fee(200), 720);
+        assert_eq!(p.asset_fee(200, None), 720);
     }
 
     #[test]
@@ -104,6 +118,7 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 1),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
         assert!(p.check_parent_vsize(1_000).is_ok());
         assert!(matches!(
@@ -126,6 +141,7 @@ mod tests {
             max_fee_rate: 50,
             units_per_sat: (1, 1),
             max_parent_vsize: 1_000,
+            max_topup_sats: 10_000,
         };
         assert!(p.check_fee_rate().is_ok());
         p.fee_rate = 51;
@@ -133,6 +149,5 @@ mod tests {
             p.check_fee_rate(),
             Err(Error::FeeRateTooHigh { .. })
         ));
-        assert_eq!(p.paid_fee_rate(), 50);
     }
 }

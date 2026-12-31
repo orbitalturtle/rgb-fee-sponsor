@@ -14,6 +14,9 @@ rgb_utxos = 5
 # Seconds between passes over the open transfers, which check payments and submit and follow
 # packages. A posted payment starts the next pass early
 poll_secs = 10
+# The proof of work quote.create needs once the UTXO slots run out, in leading zero bits. None
+# while half are free. At most 24, about a second on a phone.
+max_pow_difficulty = 20
 
 [bitcoind]
 url = "http://127.0.0.1:28443"
@@ -21,19 +24,23 @@ user = "user"
 password = "default_password"
 
 [pricing]
-# sat/vB: what quotes are priced at, and the most a package may pay
+# sat/vB: what quotes are priced at, and no new quotes above max_fee_rate (a package
+# already paid for is still raised, as far as its coin goes)
 fee_rate = 2
 max_fee_rate = 20
 # asset units per sat, as a fraction
 units_per_sat = [1, 1]
 # vB, the largest transaction to sponsor
 max_parent_vsize = 1000
+# sats, the largest top-up to send a sender with a quote (0 for none)
+max_topup_sats = 10000
 
-# The BTC coins that pay the fees: how many to keep ready, and their size. See "The pool's coins"
-# in the README for how to choose them
+# The BTC coins that pay the fees: how many to keep ready, and their size. Each open quote counts
+# against a coin, so this is also how many quotes can be open at once. See "The pool's coins" in the
+# README for how to choose them
 [pool]
 coins = 4
-coin_sats = 25000
+coin_sats = 40000
 
 # The assets accepted as payment, each with a file holding its contract
 # [[assets]]

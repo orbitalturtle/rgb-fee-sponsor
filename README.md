@@ -14,7 +14,7 @@ output and a pool UTXO and pays for both.
 
 | Module | Role |
 | --- | --- |
-| `pricing` | Package price: (parent + child vsize) × fee rate, in the asset |
+| `pricing` | Package price: (parent + child vsize) × fee rate, plus any top-up, in the asset |
 | `validator` | Checks on the released parent before any BTC is spent (pure) |
 | `fee_wallet` | The RGB wallet: per-quote AtLeast invoices, refresh, released parent |
 | `pool` | Confirmed BTC UTXOs that fund children, split from larger ones ahead of time |
@@ -24,6 +24,10 @@ output and a pool UTXO and pays for both.
 | `service` | Runs the loop on its own thread and answers requests from what it last published |
 | `api` | The JSON-RPC methods of the spec |
 | `client` | The wallet side (what rgb-sdk-core and rgb-node-api will do) |
+
+Every node on the way to a miner needs Bitcoin Core 29 or later: Core 28 refuses the 0 sat P2A
+output, and older nodes don't relay packages. The node should have such peers, or reach miners
+directly.
 
 ## Try it on regtest
 
@@ -59,7 +63,7 @@ own, without asking you. Send them only the BTC they need.
    keeps running after that: stop it once you have the addresses.
 3. Fund both wallets:
     - Pool: about `coins` × `coin_sats`, both set in the `[pool]` section of `settings.toml`
-      (100,000 sats with the example settings), plus a little for the TX that splits it, in one
+      (160,000 sats with the example settings), plus a little for the TX that splits it, in one
       amount. The program splits it into coins of `coin_sats`, but only while fewer than half of
       `coins` are that large: two large deposits with `coins = 4` would never be split.
     - RGB wallet: about `rgb_utxos` × 1,000 sats, plus a fee (`rgb_utxos` is set in
@@ -101,6 +105,11 @@ parent, the sender's TX, so it can't spend the change of another child before th
 coin therefore funds one transfer per block, and `coins` is how many transfers can be funded in the
 same block.
 
+A paid transfer can't be refused, so the program accepts no more payments than it can fund. Every
+open quote, and every transfer it may still fund, needs a free coin of its own, large enough for the
+largest of them. Above that, `quote.create` fails with `-1100`. So `coins` is also how many quotes
+can be open at once.
+
 The program looks after the coins:
 - Every 10 minutes, or sooner once it runs out, it counts the free coins of at least `coin_sats`.
   If fewer than half of `coins` are, it splits its largest coin into the missing ones, in one TX of
@@ -111,9 +120,10 @@ The program looks after the coins:
   after about half of `coins` transfers the next split takes it in.
 
 To choose the settings in `[pool]`:
-- `coin_sats` must fund the largest TX (`max_parent_vsize`) at `max_fee_rate`. The program refuses
-  less, and says how much is needed. Larger coins leave change that can fund more transfers, but
-  more BTC sits idle.
+- `coin_sats` must fund the largest TX (`max_parent_vsize`) at `max_fee_rate`, plus the largest
+  top-up (`max_topup_sats`). The program refuses less, and says how much is needed. Larger coins
+  leave change that can fund more transfers, but more BTC sits idle. They also let the fee of a
+  paid package rise further with the market, since a fee is raised as far as its coin goes.
 - More coins serve more transfers at the same time, and take more BTC: about `coins` × `coin_sats`,
   plus some to split from later.
 
@@ -128,10 +138,11 @@ curl -s http://127.0.0.1:3200/json-rpc -H 'Content-Type: application/json' \
 
 | Method | Params | Returns |
 | --- | --- | --- |
-| `server.info` | | Version, network, the times to plan with, and whether new quotes are accepted |
-| `asset.list` | | Assets accepted as payment, with their prices and what is needed to estimate a fee |
-| `quote.create` | `asset_id`, `vsize` | The fee in the asset and the invoice to pay it to |
-| `transfer.status` | `quote_id` | State, whether the signed parent was released, TXIDs, fee rate and confirmations |
+| `server.info` | | Version, network, the times to plan with, the proof of work quotes need now, and whether new quotes are accepted |
+| `asset.list` | | Assets accepted as payment, with their prices, what is needed to estimate a fee, and the top-up terms |
+| `quote.create` | `asset_id`, `vsize`, `client_ref`, `pow_timestamp`, `pow_nonce`, optional `topup_sats` and `topup_address` | The fee in the asset and the invoice to pay it to; a repeated `client_ref` gets the same quote |
+| `quote.cancel` | `quote_id` | Gives back a quote before it is paid, which frees its UTXO slot |
+| `transfer.status` | `quote_id` | State, whether the signed parent was released, TXIDs (top-up included), fee rate and confirmations |
 | `transfer.notify` | `quote_id` | `true`. Makes the Fee Sponsor check for the payment at once |
 
 To pay for a quote, a wallet adds its invoice as one more recipient of the send and sends with fee

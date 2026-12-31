@@ -13,8 +13,11 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, MIN_RETENTION_GRACE_SECS, Quote, Report, Service,
-    pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE},
+    Error, MAX_RETENTION_GRACE_SECS, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report,
+    Service, TopupRequest,
+    fee_wallet::SETTLE_CONFIRMATIONS,
+    pow::{self, Proof},
+    pricing::{CHILD_VSIZE, MIN_PARENT_VSIZE, TOPUP_VSIZE},
     service::QuoteError,
 };
 
@@ -152,6 +155,36 @@ fn strings<'a, const N: usize>(
     Ok(names.map(|n| string(n).expect("checked")))
 }
 
+/// The optional top-up of a quote request: `topup_sats` and `topup_address`, both or neither.
+fn topup(params: &Map<String, Value>) -> Result<Option<TopupRequest>, Failure> {
+    let given = |name: &str| params.get(name).is_some_and(|v| !v.is_null());
+    match (given("topup_sats"), given("topup_address")) {
+        (false, false) => Ok(None),
+        (true, false) => Err(Failure::with(
+            -1300,
+            "Missing",
+            json!({"fields": ["topup_address"]}),
+        )),
+        (false, true) => Err(invalid(&["topup_address"])),
+        (true, true) => {
+            let [sats, address] = strings(params, ["topup_sats", "topup_address"])?;
+            let sats = decimal(sats).ok_or_else(|| invalid(&["topup_sats"]))?;
+            Ok(Some(TopupRequest {
+                sats,
+                address: address.to_string(),
+            }))
+        }
+    }
+}
+
+/// Whether `client_ref` is 32 to 64 characters of `[0-9a-zA-Z_-]`.
+fn is_valid_client_ref(client_ref: &str) -> bool {
+    (32..=64).contains(&client_ref.len())
+        && client_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// A decimal string. `parse` alone would also take a plus sign.
 fn decimal(text: &str) -> Option<u64> {
     let digits = text.bytes().all(|b| b.is_ascii_digit());
@@ -170,7 +203,14 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "accepting_quotes": service.accepting_quotes(),
                 "quote_ttl_secs": terms.quote_ttl_secs.to_string(),
                 "min_retention_grace_secs": MIN_RETENTION_GRACE_SECS.to_string(),
+                "max_retention_grace_secs": MAX_RETENTION_GRACE_SECS.to_string(),
                 "status_retention_secs": terms.keep_secs.to_string(),
+                "pow_difficulty": service.pow_difficulty().to_string(),
+                "max_pow_difficulty": terms.max_pow_difficulty.to_string(),
+                "settle_confirmations": SETTLE_CONFIRMATIONS.to_string(),
+                // the type of our own invoices, for the fee. The spec allows witness ones too, which
+                // save us a UTXO slot but cost the sender sats, and aren't supported yet
+                "invoice_type": "blinded",
             }))
         }
         "asset.list" => {
@@ -195,17 +235,54 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
                 "assets": assets,
                 "fee_rate": pricing.fee_rate.to_string(),
                 "child_vsize": CHILD_VSIZE.to_string(),
+                "topup_vsize": TOPUP_VSIZE.to_string(),
+                "max_topup_sats": pricing.max_topup_sats.to_string(),
                 "min_vsize": MIN_PARENT_VSIZE.to_string(),
                 "max_vsize": pricing.max_vsize().to_string(),
             }))
         }
         "quote.create" => {
-            let [asset_id, vsize] = strings(&call.params, ["asset_id", "vsize"])?;
+            let names = [
+                "asset_id",
+                "vsize",
+                "client_ref",
+                "pow_timestamp",
+                "pow_nonce",
+            ];
+            let [asset_id, vsize, client_ref, timestamp, nonce] = strings(&call.params, names)?;
             let vsize = decimal(vsize)
                 .filter(|v| *v >= MIN_PARENT_VSIZE)
                 .ok_or_else(|| invalid(&["vsize"]))?;
-            let quote = service.quote(asset_id, vsize).await;
+            if !is_valid_client_ref(client_ref) {
+                return Err(invalid(&["client_ref"]));
+            }
+            let timestamp = decimal(timestamp).ok_or_else(|| invalid(&["pow_timestamp"]))?;
+            if !pow::is_valid_nonce(nonce) {
+                return Err(invalid(&["pow_nonce"]));
+            }
+            let request = QuoteRequest {
+                asset_id: asset_id.to_string(),
+                vsize,
+                topup: topup(&call.params)?,
+                client_ref: Some(client_ref.to_string()),
+            };
+            let proof = Proof {
+                timestamp,
+                nonce: nonce.to_string(),
+            };
+            let quote = service.quote(request, proof).await;
             quote.map(|q| quote_json(&q)).map_err(quote_failure)
+        }
+        "quote.cancel" => {
+            let [quote_id] = strings(&call.params, ["quote_id"])?;
+            match service.cancel(quote_id).await {
+                Ok(()) => Ok(Value::Bool(true)),
+                Err(QuoteError::Refused(Error::UnknownQuote(_))) => Err(quote_not_found()),
+                Err(QuoteError::Refused(Error::QuoteInUse(_))) => {
+                    Err(Failure::new(-1104, "Quote in use"))
+                }
+                Err(e) => Err(quote_failure(e)),
+            }
         }
         "transfer.status" => {
             let [quote_id] = strings(&call.params, ["quote_id"])?;
@@ -224,14 +301,18 @@ async fn dispatch(service: &Service, call: &Call) -> Result<Value, Failure> {
 }
 
 fn quote_json(quote: &Quote) -> Value {
-    json!({
+    let mut json = json!({
         "quote_id": quote.quote_id,
         "asset_id": quote.asset_id,
         "fee_amount": quote.fee_amount.to_string(),
         "invoice": quote.invoice.invoice_string(),
         "max_vsize": quote.max_vsize.to_string(),
         "expires_at": quote.expires_at.to_string(),
-    })
+    });
+    if let Some(topup) = &quote.topup {
+        json["topup_sats"] = Value::String(topup.sats.to_string());
+    }
+    json
 }
 
 fn quote_failure(error: QuoteError) -> Failure {
@@ -243,6 +324,13 @@ fn quote_failure(error: QuoteError) -> Failure {
             -1102,
             "Transaction too large",
             json!({"max_vsize": max.to_string()}),
+        ),
+        QuoteError::Refused(Error::InvalidTopup { field, .. }) => invalid(&[field]),
+        QuoteError::Refused(Error::ClientRefMismatch) => invalid(&["client_ref"]),
+        QuoteError::Refused(Error::InvalidPow { difficulty }) => Failure::with(
+            -1105,
+            "Invalid proof of work",
+            json!({"pow_difficulty": difficulty.to_string()}),
         ),
         QuoteError::Busy => Failure::with(
             -1103,
@@ -262,6 +350,7 @@ fn report_json(report: &Report) -> Value {
         ("fee_rate", report.fee_rate.map(|r| r.to_string())),
         ("confirmations", report.confirmations.map(|c| c.to_string())),
         ("reason", report.reason.clone()),
+        ("topup_txid", report.topup_txid.map(|t| t.to_string())),
     ];
     let mut json = json!({"state": report.state, "released": report.released});
     for (name, value) in fields {
@@ -284,7 +373,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::service::tests::fake;
+    use crate::service::tests::{FAKE_POW_DIFFICULTY, fake};
 
     /// The sponsor refuses any asset but one, and is out of funds for that one.
     fn service() -> Service {
@@ -304,14 +393,30 @@ mod tests {
             fee_rate: Some(2),
             confirmations: Some(0),
             reason: None,
+            topup_txid: None,
         };
         let reports = HashMap::from([("known".to_string(), submitted)]);
-        fake(reports, |asset_id, vsize| match (asset_id, vsize) {
-            ("rgb:usdt", 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
-            ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
-            _ => Err(Error::AssetNotAccepted(asset_id.to_string())),
+        fake(reports, |request| {
+            match (request.asset_id.as_str(), request.vsize) {
+                _ if request.client_ref.as_deref() == Some(USED_REF) => {
+                    Err(Error::ClientRefMismatch)
+                }
+                _ if request.topup.as_ref().is_some_and(|t| t.sats > 10_000) => {
+                    Err(Error::InvalidTopup {
+                        field: "topup_sats",
+                        reason: "too many".to_string(),
+                    })
+                }
+                ("rgb:usdt", vsize @ 1_001..) => Err(Error::ParentTooLarge { vsize, max: 1_000 }),
+                ("rgb:usdt", _) => Err(Error::NoFunds(5_000)),
+                (asset_id, _) => Err(Error::AssetNotAccepted(asset_id.to_string())),
+            }
         })
     }
+
+    /// A `client_ref` the fake treats as already used by an earlier quote with other params, so it
+    /// refuses it as the real Fee Sponsor would. It is well formed, to get past the API's own checks.
+    const USED_REF: &str = "used-used-used-used-used-used-used";
 
     fn ask(body: &str) -> Value {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -320,6 +425,24 @@ mod tests {
 
     fn call(method: &str, params: Value) -> Value {
         ask(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string())
+    }
+
+    /// `params` with a `client_ref` and a proof of work for the fake, where not given.
+    fn proved(mut params: Value) -> Value {
+        let map = params.as_object_mut().unwrap();
+        let client_ref = map
+            .entry("client_ref")
+            .or_insert(json!("5f0c2e9a41d87b36c0e4a9f1d2b7c683"));
+        let client_ref = client_ref.as_str().unwrap_or_default().to_string();
+        if !map.contains_key("pow_nonce") {
+            let timestamp = map.get("pow_timestamp").and_then(Value::as_str);
+            let timestamp = timestamp.and_then(|t| t.parse().ok()).unwrap_or_else(now);
+            let proof = Proof::solve(&client_ref, timestamp, FAKE_POW_DIFFICULTY);
+            map.entry("pow_timestamp")
+                .or_insert(json!(proof.timestamp.to_string()));
+            map.insert("pow_nonce".to_string(), json!(proof.nonce));
+        }
+        params
     }
 
     fn error(reply: &Value) -> (i64, Value) {
@@ -390,7 +513,12 @@ mod tests {
         assert_eq!(info["network"], "regtest");
         assert_eq!(info["quote_ttl_secs"], "3600");
         assert_eq!(info["min_retention_grace_secs"], "86400");
+        assert_eq!(info["max_retention_grace_secs"], "172800");
         assert_eq!(info["status_retention_secs"], "604800");
+        assert_eq!(info["pow_difficulty"], "8");
+        assert_eq!(info["max_pow_difficulty"], "24");
+        assert_eq!(info["settle_confirmations"], "1");
+        assert_eq!(info["invoice_type"], "blinded");
         assert!(decimal(info["current_time"].as_str().unwrap()).unwrap() > 1_700_000_000);
 
         let asset = json!({
@@ -405,6 +533,8 @@ mod tests {
                 "assets": [asset],
                 "fee_rate": "2",
                 "child_vsize": "160",
+                "topup_vsize": "43",
+                "max_topup_sats": "10000",
                 "min_vsize": "65",
                 "max_vsize": "1000",
             })
@@ -413,7 +543,7 @@ mod tests {
 
     #[test]
     fn quote_requests_are_checked() {
-        let quote = |params| error(&call("quote.create", params));
+        let quote = |params| error(&call("quote.create", proved(params)));
         let fields = |names: &[&str]| json!({"fields": names});
         assert_eq!(quote(json!({})), (-1300, fields(&["asset_id", "vsize"])));
         assert_eq!(
@@ -448,6 +578,117 @@ mod tests {
             (-1102, json!({"max_vsize": "1000"}))
         );
         assert_eq!(sized("rgb:usdt", "300"), (-1100, Value::Null));
+
+        let topped_up = |extra: Value| {
+            let mut params = json!({"asset_id": "rgb:usdt", "vsize": "300"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            quote(params)
+        };
+        assert_eq!(
+            topped_up(json!({"topup_sats": "3000"})),
+            (-1300, fields(&["topup_address"]))
+        );
+        assert_eq!(
+            topped_up(json!({"topup_address": "bcrt1p..."})),
+            (-1200, fields(&["topup_address"]))
+        );
+        for sats in [json!(3000), json!("3e3"), json!("-1")] {
+            assert_eq!(
+                topped_up(json!({"topup_sats": sats, "topup_address": "bcrt1p..."})),
+                (-1200, fields(&["topup_sats"])),
+                "{sats}"
+            );
+        }
+        assert_eq!(
+            topped_up(json!({"topup_sats": "10001", "topup_address": "bcrt1p..."})),
+            (-1200, fields(&["topup_sats"]))
+        );
+        // past the checks, to the sponsor
+        assert_eq!(
+            topped_up(json!({"topup_sats": "3000", "topup_address": "bcrt1p..."})),
+            (-1100, Value::Null)
+        );
+
+        let short = "a".repeat(31);
+        let long = "a".repeat(65);
+        for client_ref in [
+            json!(1),
+            json!(short),
+            json!(long),
+            json!("a".repeat(31) + "!"),
+        ] {
+            assert_eq!(
+                topped_up(json!({"client_ref": client_ref})),
+                (-1200, fields(&["client_ref"])),
+                "{client_ref}"
+            );
+        }
+        // a valid one goes on to the sponsor, which knows this one with other params
+        let fine = "0123456789abcdefABCDEF_-01234567";
+        assert_eq!(topped_up(json!({"client_ref": fine})), (-1100, Value::Null));
+        assert_eq!(
+            topped_up(json!({"client_ref": USED_REF})),
+            (-1200, fields(&["client_ref"]))
+        );
+    }
+
+    #[test]
+    fn quotes_need_a_proof_of_work() {
+        let quote = |params| error(&call("quote.create", params));
+        let fields = |names: &[&str]| json!({"fields": names});
+        let request = json!({"asset_id": "rgb:usdt", "vsize": "300"});
+        assert_eq!(
+            quote(request.clone()),
+            (-1300, fields(&["client_ref", "pow_timestamp", "pow_nonce"]))
+        );
+        let with = |extra: Value| {
+            let mut params = proved(request.clone());
+            let extra = extra.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(extra);
+            quote(params)
+        };
+        for nonce in ["", "é", "\n"] {
+            assert_eq!(
+                with(json!({"pow_nonce": nonce})),
+                (-1200, fields(&["pow_nonce"]))
+            );
+        }
+        assert_eq!(
+            with(json!({"pow_nonce": "a".repeat(65)})),
+            (-1200, fields(&["pow_nonce"]))
+        );
+        assert_eq!(
+            with(json!({"pow_timestamp": "soon"})),
+            (-1200, fields(&["pow_timestamp"]))
+        );
+        let refused = (-1105, json!({"pow_difficulty": "8"}));
+        // 0007eeb3...: 13 zero bits, but long ago
+        let old = json!({"pow_timestamp": "1791367210", "pow_nonce": "631"});
+        assert_eq!(with(old), refused);
+        // too few zero bits now
+        let client_ref = "5f0c2e9a41d87b36c0e4a9f1d2b7c683";
+        let weak = (0..)
+            .map(|n| Proof {
+                timestamp: now(),
+                nonce: n.to_string(),
+            })
+            .find(|p| p.zero_bits(client_ref) < FAKE_POW_DIFFICULTY)
+            .unwrap();
+        let weak = json!({"pow_timestamp": weak.timestamp.to_string(), "pow_nonce": weak.nonce});
+        assert_eq!(with(weak), refused);
+        // a good one goes on to the sponsor
+        assert_eq!(with(json!({})), (-1100, Value::Null));
+    }
+
+    #[test]
+    fn quotes_are_cancelled_only_before_a_payment() {
+        let cancel = |params| error(&call("quote.cancel", params));
+        assert_eq!(cancel(json!({})).0, -1300);
+        assert_eq!(cancel(json!({"quote_id": "other"})).0, -1400);
+        assert_eq!(cancel(json!({"quote_id": "known"})).0, -1104);
     }
 
     #[test]

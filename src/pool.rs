@@ -124,6 +124,10 @@ impl Pool {
     }
 
     /// Where to send BTC to fund the pool.
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn address(&self) -> &Address {
         &self.address
     }
@@ -140,6 +144,13 @@ impl Pool {
         min: Amount,
     ) -> Result<bool, Error> {
         Ok(self.find_confirmed(bitcoind_rpc, min, min)?.is_some())
+    }
+
+    /// How many known coins of at least `min` no child uses. Doesn't ask the node whether they are
+    /// still there. Coins below the target value don't count, since a split may take them.
+    pub fn count_known(&self, min: Amount) -> usize {
+        let min = min.max(self.target.coin_value);
+        self.free().filter(|c| c.value >= min).count()
     }
 
     /// Whether the last listing is long enough ago for another one.
@@ -170,6 +181,13 @@ impl Pool {
     /// Give back a coin whose child was not submitted.
     pub fn release(&mut self, coin: &Coin) {
         self.reserved.remove(&coin.outpoint);
+    }
+
+    /// Forget a coin that a confirmed TX spent: released, it would count as free until the next
+    /// listing. A reorg may bring it back, and the next listing with it.
+    pub fn spent(&mut self, coin: &Coin) {
+        self.reserved.remove(&coin.outpoint);
+        self.known.retain(|c| c.outpoint != coin.outpoint);
     }
 
     /// See `find_known`. Looks among the known coins first, since listing them reads the node's
@@ -391,6 +409,21 @@ impl Pool {
     }
 }
 
+/// A pool that knows confirmed coins of `values`, as if it had listed them.
+#[cfg(test)]
+pub(crate) fn with_known(target: Target, values: &[u64]) -> Pool {
+    let mut pool = Pool::from_seed(b"pool", Network::Regtest, target);
+    pool.known = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Coin {
+            outpoint: OutPoint::new(Hash::all_zeros(), i as u32),
+            value: Amount::from_sat(*v),
+        })
+        .collect();
+    pool
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,14 +491,7 @@ mod tests {
     #[test]
     fn a_child_takes_a_coin_with_room_but_not_the_reserve() {
         let found = |values: &[u64], min, wanted| {
-            let mut pool = Pool::from_seed(b"pool", Network::Regtest, TARGET);
-            let coins = values.iter().enumerate();
-            pool.known = coins
-                .map(|(i, v)| Coin {
-                    outpoint: OutPoint::new(Hash::all_zeros(), i as u32),
-                    value: Amount::from_sat(*v),
-                })
-                .collect();
+            let pool = with_known(TARGET, values);
             let coin = pool.find_known(Amount::from_sat(min), Amount::from_sat(wanted));
             coin.map(|c| c.value.to_sat())
         };
@@ -482,5 +508,23 @@ mod tests {
             Some(800_000)
         );
         assert_eq!(found(&[1_000], 2_000, 10_200), None);
+    }
+
+    #[test]
+    fn a_spent_coin_is_no_longer_counted() {
+        let mut pool = with_known(TARGET, &[10_000, 10_000]);
+        let coin = pool.known[0];
+        pool.reserved.insert(coin.outpoint);
+        assert_eq!(pool.count_known(Amount::from_sat(10_000)), 1);
+        // our child confirmed: the coin is gone, not free again
+        pool.spent(&coin);
+        assert_eq!(pool.count_known(Amount::from_sat(10_000)), 1);
+    }
+
+    #[test]
+    fn a_coin_a_split_may_take_is_not_counted() {
+        // a child's change, large enough for a small quote but below the target value
+        let pool = with_known(TARGET, &[10_000, 9_000]);
+        assert_eq!(pool.count_known(Amount::from_sat(5_000)), 1);
     }
 }

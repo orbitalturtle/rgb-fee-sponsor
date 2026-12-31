@@ -12,6 +12,7 @@ pub mod client;
 pub mod error;
 pub mod fee_wallet;
 pub mod pool;
+pub mod pow;
 pub mod pricing;
 pub mod rpc;
 pub mod service;
@@ -21,5 +22,6 @@ pub mod validator;
 pub use error::Error;
 pub use service::Service;
 pub use sponsor::{
-    MIN_RETENTION_GRACE_SECS, Quote, Report, SUBMIT_WINDOW_SECS, Sponsor, TransferState, coin_value,
+    MAX_RETENTION_GRACE_SECS, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report,
+    SUBMIT_WINDOW_SECS, Sponsor, Topup, TopupRequest, TransferState, coin_value,
 };

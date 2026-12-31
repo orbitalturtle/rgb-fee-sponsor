@@ -19,11 +19,13 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, TransferState, api,
+    Error, Quote, QuoteRequest, SUBMIT_WINDOW_SECS, Service, Sponsor, TopupRequest, TransferState,
+    api,
     child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Coin, Pool, Target},
+    pow::Proof,
     pricing::{Pricing, package_sats},
     rpc::BitcoindRpc,
     service::Config,
@@ -31,7 +33,7 @@ use rgb_fee_sponsor::{
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, ReceiveAmountPolicy, TransferStatus,
     bitcoin::{
-        Amount, Network, Psbt, TxOut, Txid, Witness,
+        Address, Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid, Witness,
         consensus::encode::{deserialize_hex, serialize_hex},
         transaction::Version,
     },
@@ -55,6 +57,7 @@ const PRICING: Pricing = Pricing {
     max_fee_rate: 20,
     units_per_sat: (1, 1),
     max_parent_vsize: 1_000,
+    max_topup_sats: 10_000,
 };
 
 const TARGET: Target = Target {
@@ -380,9 +383,17 @@ fn world_with_times(
 impl World {
     /// Quote and send a sponsored transfer to Bob's first invoice.
     fn sponsored_send(&mut self) -> (Quote, Txid) {
+        self.sponsored_send_topped_up(None)
+    }
+
+    /// Like `sponsored_send`, with a quote for `topup`.
+    fn sponsored_send_topped_up(&mut self, topup: Option<&TopupRequest>) -> (Quote, Txid) {
         let to_bob = blind_recipient(&self.bob_invoice, TO_BOB);
         let vsize = dry_run_vsize(&mut self.sender, &self.asset_id, vec![to_bob.clone()]);
-        let quote = self.sponsor.quote(&self.asset_id, vsize).unwrap();
+        let quote = self
+            .sponsor
+            .quote_topup(&self.asset_id, vsize, topup)
+            .unwrap();
         let txid = self.sender.send(
             &self.asset_id,
             vec![to_bob, sponsor_recipient(&quote).unwrap()],
@@ -461,6 +472,47 @@ fn run_until(w: &mut World, quote: &Quote, done: impl Fn(&TransferState) -> bool
         done(w.sponsor.status(&quote.quote_id).unwrap())
     });
     w.sponsor.status(&quote.quote_id).unwrap().clone()
+}
+
+/// A top-up of 3,000 sats to one of the sender's colored scripts, where rgb-lib finds it, and that
+/// script.
+fn topup_request(p: &mut Party) -> (TopupRequest, ScriptBuf) {
+    let coin = p
+        .wallet
+        .list_unspents(Some(p.online), false, false)
+        .unwrap()
+        .into_iter()
+        .find(|u| u.utxo.colorable && u.utxo.exists)
+        .unwrap()
+        .utxo
+        .outpoint;
+    let out = node()
+        .call("gettxout", json!([coin.txid, coin.vout, true]))
+        .unwrap();
+    let script = ScriptBuf::from_hex(out["scriptPubKey"]["hex"].as_str().unwrap()).unwrap();
+    let address = Address::from_script(&script, Network::Regtest).unwrap();
+    let topup = TopupRequest {
+        sats: 3_000,
+        address: address.to_string(),
+    };
+    (topup, script)
+}
+
+fn get_tx(txid: &Txid) -> Transaction {
+    let hex = node()
+        .call("getrawtransaction", json!([txid.to_string()]))
+        .unwrap();
+    deserialize_hex(hex.as_str().unwrap()).unwrap()
+}
+
+/// Whether the sender has a colored coin of `sats` that it can spend.
+fn has_colored_coin(p: &mut Party, sats: u64) -> bool {
+    p.refresh();
+    let unspents = p.wallet.list_unspents(Some(p.online), false, false);
+    unspents
+        .unwrap()
+        .iter()
+        .any(|u| u.utxo.colorable && u.utxo.exists && u.utxo.btc_amount == sats)
 }
 
 fn in_mempool(txid: &Txid) -> bool {
@@ -714,6 +766,70 @@ fn asset_can_be_accepted_again_after_a_restart() {
 }
 
 #[test]
+fn cancelled_quote_frees_its_slot() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut quotes = vec![];
+    while let Ok(quote) = w.sponsor.quote(&w.asset_id, 300) {
+        quotes.push(quote);
+    }
+    let id = &quotes[0].quote_id;
+    w.sponsor.cancel(id).unwrap();
+    // again, it does nothing
+    w.sponsor.cancel(id).unwrap();
+    let report = w.sponsor.report(id).unwrap();
+    assert_eq!(report.state, "expired");
+    assert_eq!(report.reason.as_deref(), Some("cancelled"));
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert!(w.sponsor.quote(&w.asset_id, 300).is_err());
+    assert!(matches!(
+        w.sponsor.cancel("unknown"),
+        Err(Error::UnknownQuote(_))
+    ));
+}
+
+#[test]
+fn paid_quote_cannot_be_cancelled() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert!(matches!(
+        w.sponsor.cancel(&quote.quote_id),
+        Err(Error::QuoteInUse(_))
+    ));
+}
+
+#[test]
+fn repeated_client_ref_gets_the_same_quote() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let request = QuoteRequest {
+        asset_id: w.asset_id.clone(),
+        vsize: 300,
+        topup: None,
+        client_ref: Some("0123456789abcdef0123456789abcdef".to_string()),
+    };
+    assert!(w.sponsor.repeated(&request).unwrap().is_none());
+    let quote = w.sponsor.quote_request(&request).unwrap();
+    assert_eq!(
+        w.sponsor.repeated(&request).unwrap().unwrap().quote_id,
+        quote.quote_id
+    );
+    let other = QuoteRequest {
+        vsize: 301,
+        ..request.clone()
+    };
+    assert!(matches!(
+        w.sponsor.repeated(&other),
+        Err(Error::ClientRefMismatch)
+    ));
+    // a cancelled quote isn't given back
+    w.sponsor.cancel(&quote.quote_id).unwrap();
+    assert!(w.sponsor.repeated(&request).unwrap().is_none());
+}
+
+#[test]
 fn withdrawn_quote_frees_its_slot() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -826,7 +942,7 @@ fn stuck_quote_does_not_hold_up_others() {
     });
 
     // one coin, enough for the small parent only: it settles while the large one keeps failing
-    let coin = package_sats(PRICING.fee_rate, small_vsize) + 1_000;
+    let coin = package_sats(PRICING.fee_rate, small_vsize, false) + 1_000;
     send_btc(&pool_address, coin as f64 / 100_000_000.0);
     mine(1);
     run_until(&mut w, &fine, |s| {
@@ -1040,6 +1156,11 @@ fn unpaid_quotes_expire_and_free_their_slots() {
             .iter()
             .all(|q| state(&w, q) == TransferState::Expired)
     );
+    // cancelling one now does nothing, since nothing was paid
+    w.sponsor.cancel(&quotes[0].quote_id).unwrap();
+    let report = w.sponsor.report(&quotes[0].quote_id).unwrap();
+    assert_eq!(report.state, "expired");
+    assert_ne!(report.reason.as_deref(), Some("cancelled"));
     w.sponsor.quote(&w.asset_id, 300).unwrap();
 }
 
@@ -1257,15 +1378,21 @@ fn fee_is_raised_when_the_market_rises() {
     };
     assert!((2.0..2.2).contains(&fee_rate_of(&child)));
 
-    // the last is above our limit of 20 sat/vB: it pays the limit, and there are no new quotes
-    for (market, paid) in [(10, 10.0), (100, 20.0)] {
-        w.sponsor.set_fee_rate(market);
-        assert!(w.sponsor.tick().unwrap().is_empty());
-        let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
-        assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
-        assert!((paid..paid * 1.1).contains(&fee_rate_of(&raised)));
-        child = raised;
-    }
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
+    assert!((10.0..11.0).contains(&fee_rate_of(&raised)));
+    child = raised;
+
+    // above our quoting limit of 20 sat/vB: a paid quote still pays the market rate, which this
+    // coin can afford, but there are no new quotes
+    w.sponsor.set_fee_rate(100);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(in_mempool(&txid) && in_mempool(&raised) && !in_mempool(&child));
+    assert!((100.0..110.0).contains(&fee_rate_of(&raised)));
+    child = raised;
     assert!(matches!(
         w.sponsor.quote(&w.asset_id, 300),
         Err(Error::FeeRateTooHigh { .. })
@@ -1358,6 +1485,200 @@ fn dropped_package_is_submitted_again() {
 }
 
 #[test]
+fn dropped_package_expires_once_too_late() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // once the flag is set, the node doesn't know any TX
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    let sponsor_node = node_behind(move |request, reply| {
+        if request.contains("getrawtransaction") && flag.load(Ordering::SeqCst) {
+            return Some(r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#.to_string());
+        }
+        Some(reply)
+    });
+    let mut w = world_with_times(sponsor_node, 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, txid) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let coin = coin_of(&state, txid);
+    dropped.store(true, Ordering::SeqCst);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Expired
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert!(report.released);
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("dropped, and too late to submit again")
+    );
+    // an old copy of the package may still confirm
+    assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_ok());
+
+    // and here does: its coin is spent, and the transfer forgotten
+    dropped.store(false, Ordering::SeqCst);
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_err());
+}
+
+#[test]
+fn fee_is_not_raised_past_the_deadline() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_times(node(), 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, txid) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let child = child_of(&state);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+    // the parent may confirm too late, and the transfer fail
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), child);
+    assert!(in_mempool(&txid) && in_mempool(&child));
+}
+
+/// The pool coin that the child of `state` spends.
+fn coin_of(state: &TransferState, parent: Txid) -> OutPoint {
+    let child = match state {
+        TransferState::Confirmed {
+            child_txid: Some(child_txid),
+            ..
+        } => *child_txid,
+        state => child_of(state),
+    };
+    let child = get_tx(&child);
+    let coin = child
+        .input
+        .iter()
+        .find(|i| i.previous_output.txid != parent);
+    coin.unwrap().previous_output
+}
+
+/// Take the last block out of the chain, as a reorg does. Its TXs go back to the mempool, if the
+/// node takes them.
+fn invalidate_tip() {
+    let tip = node().call("getbestblockhash", json!([])).unwrap();
+    node().call("invalidateblock", json!([tip])).unwrap();
+}
+
+/// Run until the parent confirms, and stop before the transfer can settle.
+fn run_until_confirmed(w: &mut World, quote: &Quote) -> TransferState {
+    run_until(w, quote, |s| matches!(s, TransferState::Submitted { .. }));
+    mine(1);
+    let state = run_until(w, quote, |s| {
+        *s != TransferState::Quoted && !matches!(s, TransferState::Submitted { .. })
+    });
+    assert!(
+        matches!(state, TransferState::Confirmed { .. }),
+        "{state:?}"
+    );
+    state
+}
+
+#[test]
+fn reorg_takes_a_confirmed_transfer_back_to_submitted() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, txid) = w.sponsored_send();
+    run_until_confirmed(&mut w, &quote);
+
+    invalidate_tip();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    assert!(in_mempool(&txid) && in_mempool(&child_of(&state)));
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!((report.state, report.confirmations), ("submitted", Some(0)));
+
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert!(
+        matches!(state, TransferState::Settled { parent_txid, child_txid: Some(_) } if parent_txid == txid)
+    );
+    // the coin of our child isn't held any more: the other two and its change are free
+    assert_eq!(w.drain_pool().len(), 3);
+}
+
+#[test]
+fn reorg_with_a_conflict_makes_a_confirmed_transfer_unpaid() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, conflict) = w.sponsored_send_with_conflict();
+    run_until_confirmed(&mut w, &quote);
+
+    // the other branch has a TX that spends the parent's input
+    invalidate_tip();
+    mine_tx(&conflict);
+    let state = run_until(&mut w, &quote, |s| {
+        !matches!(
+            s,
+            TransferState::Confirmed { .. } | TransferState::Submitted { .. }
+        )
+    });
+    assert!(matches!(state, TransferState::Unpaid(_)), "{state:?}");
+    assert_eq!(w.sponsor.report(&quote.quote_id).unwrap().state, "unpaid");
+    // our child's coin is free again, besides the conflict's output to the pool
+    assert_eq!(w.drain_pool().len(), 4);
+}
+
+#[test]
+fn reorg_past_the_deadline_expires_a_confirmed_transfer() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // once the flag is set, the node doesn't know any TX: the package didn't come back
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    let sponsor_node = node_behind(move |request, reply| {
+        if request.contains("getrawtransaction") && flag.load(Ordering::SeqCst) {
+            return Some(r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#.to_string());
+        }
+        Some(reply)
+    });
+    let mut w = world_with_times(sponsor_node, 7_200, 60);
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    let quoted_at = now();
+    let (quote, txid) = w.sponsored_send();
+    let coin = coin_of(&run_until_confirmed(&mut w, &quote), txid);
+    while now() <= quoted_at + 61 {
+        sleep(Duration::from_secs(1));
+    }
+
+    invalidate_tip();
+    dropped.store(true, Ordering::SeqCst);
+    let state = run_until(&mut w, &quote, |s| {
+        !matches!(s, TransferState::Confirmed { .. })
+    });
+    assert_eq!(state, TransferState::Expired);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("dropped, and too late to submit again")
+    );
+    // our package may still confirm on the other branch
+    assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+}
+
+#[test]
 fn refused_package_holds_no_coin() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -1379,11 +1700,12 @@ fn refused_package_holds_no_coin() {
         .send_end(sender.online, signed.to_string())
         .unwrap();
 
-    wait_for("package refused", || {
-        w.bob.refresh();
-        let errors = w.sponsor.tick().unwrap();
-        errors.contains_key(&quote.quote_id)
-    });
+    // it can never be valid, so the transfer ends rather than counting against a coin
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert_eq!(
+        state,
+        TransferState::Unpaid("the parent's scripts fail".to_string())
+    );
     assert_eq!(w.drain_pool().len(), 3);
 }
 
@@ -1412,6 +1734,145 @@ fn parent_double_spent_after_submitting_frees_its_coin() {
 }
 
 #[test]
+fn child_tops_up_the_sender() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (topup, script) = topup_request(&mut w.sender);
+
+    // refused before any invoice is issued
+    let refused = |t: TopupRequest, w: &mut World| {
+        let quote = w.sponsor.quote_topup(&w.asset_id, 300, Some(&t));
+        matches!(quote, Err(Error::InvalidTopup { .. }))
+    };
+    let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string();
+    for t in [
+        TopupRequest {
+            address: mainnet,
+            ..topup.clone()
+        },
+        TopupRequest {
+            sats: 329,
+            ..topup.clone()
+        },
+        TopupRequest {
+            sats: PRICING.max_topup_sats + 1,
+            ..topup.clone()
+        },
+    ] {
+        assert!(refused(t.clone(), &mut w), "{t:?}");
+    }
+
+    let (quote, txid) = w.sponsored_send_topped_up(Some(&topup));
+    assert_eq!(quote.topup.as_ref().unwrap().sats, 3_000);
+    assert_eq!(
+        quote.fee_amount,
+        PRICING.asset_fee(quote.max_vsize, None) + 43 * PRICING.fee_rate + 3_000
+    );
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let child_txid = child_of(&state);
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.topup_txid, Some(child_txid));
+    let paid = TxOut {
+        value: Amount::from_sat(3_000),
+        script_pubkey: script,
+    };
+    assert!(get_tx(&child_txid).output.contains(&paid));
+
+    mine(1);
+    wait_for("everybody settles", || {
+        w.sender.refresh();
+        w.bob.refresh();
+        w.sponsor.tick().unwrap();
+        w.sponsor.report(&quote.quote_id).unwrap().state == "settled"
+            && w.sender.sender_status(&txid) == TransferStatus::Settled
+    });
+    assert_eq!(
+        w.sponsor.report(&quote.quote_id).unwrap().topup_txid,
+        Some(child_txid)
+    );
+    // the sender's wallet can spend it
+    assert!(has_colored_coin(&mut w.sender, 3_000));
+}
+
+#[test]
+fn topup_is_sent_on_its_own_if_somebody_else_pays() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut stranger = Pool::from_seed(&now().to_le_bytes(), Network::Regtest, TARGET);
+    send_btc(&stranger.address().to_string(), 0.001);
+    mine(1);
+    let (topup, script) = topup_request(&mut w.sender);
+    let (quote, txid) = w.sponsored_send_topped_up(Some(&topup));
+    let mut parent = None;
+    wait_for("parent released", || {
+        w.bob.refresh();
+        w.sponsor.wallet().refresh().unwrap();
+        parent = w.sponsor.wallet().released_parent(&quote.quote_id).unwrap();
+        parent.is_some()
+    });
+    let parent = parent.unwrap();
+    let coin = stranger
+        .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
+        .unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
+    node().submit_package(&parent, &child).unwrap();
+    mine(1);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(
+            s,
+            TransferState::Confirmed { .. } | TransferState::Settled { .. }
+        )
+    });
+    assert!(matches!(
+        state,
+        TransferState::Confirmed {
+            child_txid: None,
+            ..
+        } | TransferState::Settled {
+            child_txid: None,
+            ..
+        }
+    ));
+
+    // the next pass sends it
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let topup_txid = w.sponsor.report(&quote.quote_id).unwrap().topup_txid;
+    let topup_txid = topup_txid.expect("top-up sent");
+    assert_ne!(topup_txid, txid);
+    assert!(in_mempool(&topup_txid));
+    let paid = TxOut {
+        value: Amount::from_sat(3_000),
+        script_pubkey: script,
+    };
+    assert!(get_tx(&topup_txid).output.contains(&paid));
+    // and only once
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.topup_txid, Some(topup_txid));
+
+    mine(1);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(node().tx_confirmations(&topup_txid).unwrap().unwrap() > 0);
+    assert!(has_colored_coin(&mut w.sender, 3_000));
+}
+
+fn assert_submitted_by_others(w: &World, quote: &Quote, txid: Txid) {
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::SubmittedByOthers { parent_txid: txid }
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.state, "submitted");
+    assert_eq!((report.txid, report.child_txid), (Some(txid), None));
+    assert_eq!((report.fee_rate, report.confirmations), (None, Some(0)));
+}
+
+#[test]
 fn parent_paid_by_somebody_else_settles() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -1430,14 +1891,11 @@ fn parent_paid_by_somebody_else_settles() {
     let coin = stranger
         .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
         .unwrap();
-    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
     node().submit_package(&parent, &child).unwrap();
 
     assert!(w.sponsor.tick().unwrap().is_empty());
-    assert_eq!(
-        *w.sponsor.status(&quote.quote_id).unwrap(),
-        TransferState::Quoted
-    );
+    assert_submitted_by_others(&w, &quote, txid);
     mine(1);
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Settled { .. })
@@ -1478,8 +1936,18 @@ fn parent_confirmed_before_its_release_to_us_settles() {
     let coin = stranger
         .take(&node(), Amount::ONE_SAT, Amount::ONE_SAT)
         .unwrap();
-    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000)).unwrap();
+    let child = build_child(&parent, &coin, &stranger, Amount::from_sat(2_000), None).unwrap();
     node().submit_package(&parent, &child).unwrap();
+    // followed from `acked` on, though it hasn't been released to us
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(
+        w.sponsor
+            .wallet()
+            .released_parent(&quote.quote_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_submitted_by_others(&w, &quote, txid);
     mine(1);
     // until the indexer has the block, our wallet would still ask the proxy
     sleep(Duration::from_secs(5));
@@ -1517,6 +1985,25 @@ fn fee_is_raised_as_far_as_the_coin_goes() {
     // and it stays there
     assert!(w.sponsor.tick().unwrap().is_empty());
     assert_eq!(child_of(w.sponsor.status(&quote.quote_id).unwrap()), raised);
+}
+
+#[test]
+fn quote_paid_above_the_limit_is_still_submitted() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    // enough for our limit of 20 sat/vB, not for the market's 100
+    send_btc(&w.sponsor.pool().address().to_string(), 0.0002);
+    mine(1);
+    let (quote, _) = w.sponsored_send();
+    w.sponsor.set_fee_rate(100);
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    assert!(
+        matches!(state, TransferState::Submitted { .. }),
+        "{state:?}"
+    );
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    let paid = report.fee_rate.unwrap();
+    assert!((20..100).contains(&paid), "{paid}");
 }
 
 #[test]
@@ -1658,9 +2145,43 @@ impl Api {
             .unwrap()
     }
 
+    /// `params` with a fresh `client_ref` and a proof of work at the current difficulty.
+    fn proved(&self, params: Value) -> Value {
+        let info = self.call("server.info", json!({}));
+        let difficulty = info["result"]["pow_difficulty"].as_str().unwrap();
+        self.proved_at(params, difficulty.parse().unwrap())
+    }
+
+    fn proved_at(&self, mut params: Value, difficulty: u32) -> Value {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::SeqCst);
+        let client_ref = format!("{:032x}", now() as usize * 1_000 + count);
+        let proof = Proof::solve(&client_ref, now(), difficulty);
+        let map = params.as_object_mut().unwrap();
+        map.insert("client_ref".to_string(), json!(client_ref));
+        map.insert(
+            "pow_timestamp".to_string(),
+            json!(proof.timestamp.to_string()),
+        );
+        map.insert("pow_nonce".to_string(), json!(proof.nonce));
+        params
+    }
+
+    /// `quote.create` with a proof of work, made again as a wallet does if the difficulty rose
+    /// since `server.info` gave it.
+    fn create(&self, params: Value) -> Value {
+        let reply = self.call("quote.create", self.proved(params.clone()));
+        if reply["error"]["code"] != -1105 {
+            return reply;
+        }
+        let difficulty = reply["error"]["data"]["pow_difficulty"].as_str().unwrap();
+        let params = self.proved_at(params, difficulty.parse().unwrap());
+        self.call("quote.create", params)
+    }
+
     fn quote(&self, asset_id: &str, vsize: u64) -> Quote {
         let params = json!({"asset_id": asset_id, "vsize": vsize.to_string()});
-        let reply = self.call("quote.create", params);
+        let reply = self.create(params);
         let text = |name: &str| {
             let value = reply["result"][name].as_str();
             value.unwrap_or_else(|| panic!("{reply}")).to_string()
@@ -1672,6 +2193,8 @@ impl Api {
             invoice: Invoice::new(text("invoice")).unwrap(),
             max_vsize: text("max_vsize").parse().unwrap(),
             expires_at: text("expires_at").parse().unwrap(),
+            topup: None,
+            client_ref: None,
         }
     }
 
@@ -1795,6 +2318,129 @@ fn underpaid_send_is_reported_by_the_api() {
 }
 
 #[test]
+fn api_quotes_no_more_than_the_pool_can_fund() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let w = world();
+    let api = Api::serve(w.sponsor, 3_600);
+    // one coin each, since a quote reserves none until the release
+    let quotes: Vec<Quote> = (0..3).map(|_| api.quote(&w.asset_id, 300)).collect();
+    let params = json!({"asset_id": w.asset_id, "vsize": "300"});
+    let reply = api.create(params.clone());
+    assert_eq!(reply["error"]["code"], -1100, "{reply}");
+
+    // a quote given back frees its coin
+    let cancelled = api.call("quote.cancel", json!({"quote_id": quotes[0].quote_id}));
+    assert_eq!(cancelled["result"], true, "{cancelled}");
+    let reply = api.create(params);
+    assert!(reply["result"]["quote_id"].is_string(), "{reply}");
+}
+
+#[test]
+fn api_refuses_an_invalid_topup_as_invalid_without_coins_too() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let (topup, _) = topup_request(&mut w.sender);
+    let api = Api::serve(w.sponsor, 3_600);
+    let params = json!({
+        "asset_id": w.asset_id,
+        "vsize": "300",
+        "topup_sats": "1000000",
+        "topup_address": topup.address,
+    });
+    let reply = api.create(params);
+    assert_eq!(reply["error"]["code"], -1200, "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["fields"],
+        json!(["topup_sats"]),
+        "{reply}"
+    );
+}
+
+#[test]
+fn proof_of_work_rises_as_slots_run_low() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let mut quotes = vec![];
+    while let Ok(quote) = w.sponsor.quote(&w.asset_id, 300) {
+        quotes.push(quote);
+    }
+    w.sponsor.cancel(&quotes[0].quote_id).unwrap();
+    // a coin for each open quote and one more, or the API refuses at once
+    let address = w.sponsor.pool().address().to_string();
+    for _ in 0..quotes.len() {
+        send_btc(&address, 0.001);
+    }
+    mine(1);
+    let api = Api::serve(w.sponsor, 3_600);
+    let info = api.call("server.info", json!({}))["result"].clone();
+    let difficulty: u32 = info["pow_difficulty"].as_str().unwrap().parse().unwrap();
+    assert!(difficulty > 0, "{info}");
+    assert_eq!(info["max_pow_difficulty"], "20");
+
+    let client_ref = "0123456789abcdef0123456789abcdef";
+    let weak = (0..)
+        .map(|n| Proof {
+            timestamp: now(),
+            nonce: n.to_string(),
+        })
+        .find(|p| p.zero_bits(client_ref) < difficulty)
+        .unwrap();
+    let mut params = json!({
+        "asset_id": w.asset_id,
+        "vsize": "300",
+        "client_ref": client_ref,
+        "pow_timestamp": weak.timestamp.to_string(),
+        "pow_nonce": weak.nonce,
+    });
+    let reply = api.call("quote.create", params.clone());
+    assert_eq!(reply["error"]["code"], -1105, "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["pow_difficulty"],
+        difficulty.to_string()
+    );
+
+    let proof = Proof::solve(client_ref, now(), difficulty);
+    params["pow_timestamp"] = json!(proof.timestamp.to_string());
+    params["pow_nonce"] = json!(proof.nonce);
+    let reply = api.call("quote.create", params.clone());
+    let quote_id = reply["result"]["quote_id"].clone();
+    assert!(quote_id.is_string(), "{reply}");
+    // a repeat gets it back without a new proof, even with no slot left
+    params["pow_nonce"] = json!(weak.nonce);
+    let reply = api.call("quote.create", params);
+    assert_eq!(reply["result"]["quote_id"], quote_id, "{reply}");
+}
+
+#[test]
+fn proof_of_work_rises_as_coins_run_low() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // 3 coins of the 4 the pool aims for, and plenty of UTXO slots
+    let mut w = world();
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert_eq!(w.sponsor.free_coins(), (2, 4));
+    w.sponsor.quote(&w.asset_id, 300).unwrap();
+    assert_eq!(w.sponsor.free_coins(), (1, 4));
+    let api = Api::serve(w.sponsor, 3_600);
+    let client_ref = "0123456789abcdef0123456789abcdef";
+    let none = (0..)
+        .map(|n| Proof {
+            timestamp: now(),
+            nonce: n.to_string(),
+        })
+        .find(|p| p.zero_bits(client_ref) == 0)
+        .unwrap();
+    let params = json!({
+        "asset_id": w.asset_id,
+        "vsize": "300",
+        "client_ref": client_ref,
+        "pow_timestamp": none.timestamp.to_string(),
+        "pow_nonce": none.nonce,
+    });
+    let reply = api.call("quote.create", params);
+    assert_eq!(reply["error"]["code"], -1105, "{reply}");
+}
+
+#[test]
 fn api_refuses_quotes_while_the_node_is_down() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let unreachable = BitcoindRpc::new("http://127.0.0.1:1", "user", "password");
@@ -1804,7 +2450,7 @@ fn api_refuses_quotes_while_the_node_is_down() {
     assert_eq!(info["result"]["accepting_quotes"], false);
     let quote = |asset_id: &str, vsize: &str| {
         let params = json!({"asset_id": asset_id, "vsize": vsize});
-        api.call("quote.create", params)["error"]["code"].clone()
+        api.create(params)["error"]["code"].clone()
     };
     assert_eq!(quote(&w.asset_id, "300"), -1100);
     // requests that we would never accept say so all the same
