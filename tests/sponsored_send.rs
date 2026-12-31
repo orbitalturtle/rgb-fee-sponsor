@@ -85,6 +85,26 @@ fn mine(blocks: u64) {
     miner()
         .call("generatetoaddress", json!([blocks, address]))
         .unwrap();
+    wait_for_indexer();
+}
+
+/// Wait until the indexer the wallets ask has the node's last block.
+fn wait_for_indexer() {
+    let tip = node().call("getbestblockhash", json!([])).unwrap();
+    let height = node().call("getblockheader", json!([tip])).unwrap()["height"].clone();
+    let header = node().call("getblockheader", json!([tip, false])).unwrap();
+    let request = json!({"id": 0, "method": "blockchain.block.header", "params": [height]});
+    let ask = || -> std::io::Result<Value> {
+        let mut stream = TcpStream::connect(ELECTRUM.trim_start_matches("tcp://"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        writeln!(stream, "{request}")?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        Ok(serde_json::from_str(&reply)?)
+    };
+    wait_for("the indexer to have the last block", || {
+        ask().is_ok_and(|reply| reply["result"] == header)
+    });
 }
 
 /// Mine a block with just `tx`, whether or not the mempool would take it.
@@ -93,6 +113,7 @@ fn mine_tx(tx: &str) {
     miner()
         .call("generateblock", json!([address, [tx]]))
         .unwrap();
+    wait_for_indexer();
 }
 
 fn send_btc(address: &str, btc: f64) {
@@ -399,6 +420,14 @@ impl World {
             vec![to_bob, sponsor_recipient(&quote).unwrap()],
         );
         (quote, txid)
+    }
+
+    /// Wait until the Fee Sponsor may no longer submit the package of `quote`.
+    fn wait_until_too_late(&self, quote: &Quote) {
+        let quoted_at = quote.expires_at - self.start.quote_ttl_secs;
+        while now() <= quoted_at + self.start.submit_window_secs {
+            sleep(Duration::from_secs(1));
+        }
     }
 
     /// Like `sponsored_send`, but returns a TX of the sender's that spends the same input
@@ -1173,7 +1202,6 @@ fn package_is_not_submitted_too_late() {
     let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
     let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
     let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
-    let quoted_at = now();
     let txid = w.sender.send(
         &w.asset_id,
         vec![to_bob, sponsor_recipient(&quote).unwrap()],
@@ -1186,9 +1214,7 @@ fn package_is_not_submitted_too_late() {
         matches!(errors.get(&quote.quote_id), Some(Error::NoFunds(_)))
     });
     coins.iter().for_each(|c| w.sponsor.pool().release(c));
-    while now() <= quoted_at + 61 {
-        sleep(Duration::from_secs(1));
-    }
+    w.wait_until_too_late(&quote);
     assert!(w.sponsor.tick().unwrap().is_empty());
     assert_eq!(
         *w.sponsor.status(&quote.quote_id).unwrap(),
@@ -1499,16 +1525,13 @@ fn dropped_package_expires_once_too_late() {
     let mut w = world_with_times(sponsor_node, 7_200, 60);
     send_btc(&w.sponsor.pool().address().to_string(), 0.001);
     mine(1);
-    let quoted_at = now();
     let (quote, txid) = w.sponsored_send();
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Submitted { .. })
     });
     let coin = coin_of(&state, txid);
     dropped.store(true, Ordering::SeqCst);
-    while now() <= quoted_at + 61 {
-        sleep(Duration::from_secs(1));
-    }
+    w.wait_until_too_late(&quote);
     assert!(w.sponsor.tick().unwrap().is_empty());
     assert_eq!(
         *w.sponsor.status(&quote.quote_id).unwrap(),
@@ -1539,15 +1562,12 @@ fn fee_is_not_raised_past_the_deadline() {
     let mut w = world_with_times(node(), 7_200, 60);
     send_btc(&w.sponsor.pool().address().to_string(), 0.001);
     mine(1);
-    let quoted_at = now();
     let (quote, txid) = w.sponsored_send();
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Submitted { .. })
     });
     let child = child_of(&state);
-    while now() <= quoted_at + 61 {
-        sleep(Duration::from_secs(1));
-    }
+    w.wait_until_too_late(&quote);
     // the parent may confirm too late, and the transfer fail
     w.sponsor.set_fee_rate(10);
     assert!(w.sponsor.tick().unwrap().is_empty());
@@ -1656,12 +1676,9 @@ fn reorg_past_the_deadline_expires_a_confirmed_transfer() {
     let mut w = world_with_times(sponsor_node, 7_200, 60);
     send_btc(&w.sponsor.pool().address().to_string(), 0.001);
     mine(1);
-    let quoted_at = now();
     let (quote, txid) = w.sponsored_send();
     let coin = coin_of(&run_until_confirmed(&mut w, &quote), txid);
-    while now() <= quoted_at + 61 {
-        sleep(Duration::from_secs(1));
-    }
+    w.wait_until_too_late(&quote);
 
     invalidate_tip();
     dropped.store(true, Ordering::SeqCst);
@@ -1949,8 +1966,6 @@ fn parent_confirmed_before_its_release_to_us_settles() {
     );
     assert_submitted_by_others(&w, &quote, txid);
     mine(1);
-    // until the indexer has the block, our wallet would still ask the proxy
-    sleep(Duration::from_secs(5));
 
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Settled { .. })
