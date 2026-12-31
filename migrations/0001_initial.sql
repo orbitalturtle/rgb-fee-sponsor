@@ -34,6 +34,8 @@ CREATE TABLE quotes (
 
     -- the wallet's reference for the transfer: a repeat of the request with it gets the same quote
     client_ref      TEXT,
+    -- where the RGB wallet keeps the transfer
+    batch_transfer_idx INTEGER NOT NULL,
 
     -- the top-up the quote includes, if any: sats, and the sender's script as hex
     topup_sats      INTEGER,

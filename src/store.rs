@@ -76,9 +76,9 @@ impl Store {
                      submit_by, state, reason, finished_at, txid, child_txid, confirmations, parent,
                      coin, coin_sats, received_amount, paid_sats, fee_rate, quoted_fee_rate,
                      progress, topup_sats, topup_script, topup_tx, topup_coin, topup_coin_sats,
-                     client_ref)
+                     client_ref, batch_transfer_idx)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                     ?, ?)
+                     ?, ?, ?)
                  ON CONFLICT (quote_id) DO UPDATE SET
                      state = excluded.state, reason = excluded.reason,
                      finished_at = excluded.finished_at, txid = excluded.txid,
@@ -116,6 +116,7 @@ impl Store {
             .bind(topup_coin.map(|c| c.outpoint.to_string()))
             .bind(topup_coin.map(|c| int(c.value.to_sat())))
             .bind(&quote.client_ref)
+            .bind(entry.batch_transfer_idx)
             .execute(&mut *db)
             .await?;
             // those of the last package stay, as a record
@@ -221,6 +222,7 @@ impl Store {
             |column: &str| Ok::<_, Error>(row.try_get::<Option<i64>, _>(column)?.map(uint));
         let received_amount: Option<String> = row.try_get("received_amount")?;
         Ok(Entry {
+            batch_transfer_idx: row.try_get("batch_transfer_idx")?,
             submit_by: uint(row.try_get("submit_by")?),
             state: transfer_state,
             finished_at: optional_int("finished_at")?,

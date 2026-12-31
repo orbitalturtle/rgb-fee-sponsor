@@ -220,6 +220,8 @@ pub struct Report {
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub quote: Quote,
+    /// where our RGB wallet keeps the transfer
+    pub batch_transfer_idx: i32,
     /// UNIX timestamp in seconds. Never submit later
     pub submit_by: u64,
     pub state: TransferState,
@@ -509,12 +511,26 @@ impl Sponsor {
 
     /// Take back a quote that its sender never got.
     pub fn withdraw(&mut self, quote: &Quote) -> Result<(), Error> {
-        if let Some(transfer) = self.wallet.transfer(&quote.asset_id, &quote.quote_id)? {
-            self.wallet.withdraw(&transfer)?;
-        }
-        self.store.remove(&quote.quote_id)?;
+        let Some(entry) = self.quotes.get(&quote.quote_id).cloned() else {
+            return Ok(());
+        };
+        self.withdraw_entry(&entry)?;
         self.quotes.remove(&quote.quote_id);
         Ok(())
+    }
+
+    fn withdraw_entry(&mut self, entry: &Entry) -> Result<(), Error> {
+        if let Some(transfer) = self.transfer(entry)? {
+            self.wallet.withdraw(&transfer)?;
+        }
+        self.store.remove(&entry.quote.quote_id)
+    }
+
+    /// The transfer of `entry` in our RGB wallet.
+    fn transfer(&self, entry: &Entry) -> Result<Option<Transfer>, Error> {
+        let quote = &entry.quote;
+        self.wallet
+            .transfer(&quote.asset_id, &quote.quote_id, entry.batch_transfer_idx)
     }
 
     /// Forget the transfers that reached a final state at least `keep_secs` ago. They stay in the
@@ -653,6 +669,7 @@ impl Sponsor {
         };
         let entry = Entry {
             quote: quote.clone(),
+            batch_transfer_idx: data.batch_transfer_idx,
             submit_by: quoted_at + self.submit_window_secs,
             state: TransferState::Quoted,
             finished_at: None,
@@ -667,7 +684,7 @@ impl Sponsor {
             topup_sent: None,
         };
         if let Err(e) = self.store.save(&entry) {
-            if let Err(e) = self.withdraw(&quote) {
+            if let Err(e) = self.withdraw_entry(&entry) {
                 log::warn!("withdrawing quote {}: {e}", quote.quote_id);
             }
             return Err(e);
@@ -693,7 +710,7 @@ impl Sponsor {
         if entry.state != TransferState::Quoted || entry.progress != Progress::Quoted {
             return Err(in_use());
         }
-        let transfer = self.wallet.transfer(&entry.quote.asset_id, quote_id)?;
+        let transfer = self.transfer(entry)?;
         // unless an earlier try failed it but couldn't save that
         if let Some(transfer) = transfer.filter(|t| !is_withdrawn(t)) {
             // a payment may have arrived since the last pass
@@ -844,7 +861,7 @@ impl Sponsor {
                 if let Some(submitted) = self.resolve_package(id)? {
                     return Ok(Some(submitted));
                 }
-                let Some(transfer) = self.wallet.transfer(&quote.asset_id, id)? else {
+                let Some(transfer) = self.transfer(&self.quotes[id])? else {
                     return Ok(None);
                 };
                 let entry = &self.quotes[id];
@@ -943,7 +960,7 @@ impl Sponsor {
                 if let Some(state) = self.reorged(id, parent_txid, child_txid)? {
                     return Ok(Some(state));
                 }
-                let transfer = self.wallet.transfer(&quote.asset_id, id)?;
+                let transfer = self.transfer(&self.quotes[id])?;
                 if transfer.as_ref().is_some_and(fee_wallet::is_failed) {
                     // it confirmed too late, and can't settle any more. Our child, if it was ours,
                     // spent its coin
@@ -1234,7 +1251,7 @@ impl Sponsor {
 
     /// Whether our wallet has failed the transfer.
     fn has_failed(&self, id: &str) -> Result<bool, Error> {
-        let transfer = self.wallet.transfer(&self.quotes[id].quote.asset_id, id)?;
+        let transfer = self.transfer(&self.quotes[id])?;
         Ok(transfer.is_some_and(|t| fee_wallet::is_failed(&t)))
     }
 
@@ -1482,6 +1499,7 @@ mod tests {
                 topup,
                 client_ref: None,
             },
+            batch_transfer_idx: 7,
             submit_by: SUBMIT_BY,
             state,
             finished_at: None,
@@ -1678,6 +1696,7 @@ mod tests {
                 let loaded = store.load().unwrap().remove(0);
                 assert_eq!(loaded.state, *state);
                 assert_eq!(loaded.progress, saved.progress);
+                assert_eq!(loaded.batch_transfer_idx, saved.batch_transfer_idx);
             }
         }
     }

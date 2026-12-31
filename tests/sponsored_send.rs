@@ -41,8 +41,8 @@ use rgb_lib::{
     keys::{Keys, WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, ReceiveData,
-        Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet,
-        WalletData, WitnessData,
+        Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, Transfer, TransferScope,
+        Wallet, WalletData, WitnessData,
     },
 };
 use serde_json::{Value, json};
@@ -261,6 +261,17 @@ impl Party {
             .unwrap()
             .status
     }
+}
+
+/// The transfer that pays the invoice `recipient_id`.
+fn transfer(wallet: &FeeWallet, recipient_id: &str) -> Transfer {
+    wallet
+        .wallet()
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.recipient_id.as_deref() == Some(recipient_id))
+        .unwrap()
 }
 
 fn dry_run_vsize(p: &mut Party, asset_id: &str, recipients: Vec<Recipient>) -> u64 {
@@ -1186,8 +1197,7 @@ fn refresh_failure_is_reported() {
     // we accept the payment, then wait for the parent: the recipient hasn't accepted yet
     wait_for("payment accepted", || {
         assert!(w.sponsor.tick().unwrap().is_empty());
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
-        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+        transfer(w.sponsor.wallet(), &quote.quote_id).status == TransferStatus::WaitingBroadcast
     });
 
     cut.store(true, Ordering::SeqCst);
@@ -1815,8 +1825,8 @@ fn quote_withdrawn_just_before_we_stopped_was_not_nacked() {
     // as if we had stopped while cancelling them
     for quote in &quotes {
         let wallet = w.sponsor.wallet();
-        let transfer = wallet.transfer(&w.asset_id, &quote.quote_id);
-        wallet.withdraw(&transfer.unwrap().unwrap()).unwrap();
+        let transfer = transfer(wallet, &quote.quote_id);
+        wallet.withdraw(&transfer).unwrap();
     }
     let mut w = w.restart(node());
     // the wallet may cancel again, before we notice or after
@@ -1892,12 +1902,28 @@ fn invoice_without_a_quote_is_withdrawn_at_the_start() {
     let unseen = wallet.invoice(&w.asset_id, 1, now() + 7_200).unwrap();
 
     let mut w = w.restart(node());
-    let mut status = |id: &str| {
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, id);
-        transfer.unwrap().unwrap().status
-    };
+    let mut status = |id: &str| transfer(w.sponsor.wallet(), id).status;
     assert_eq!(status(&unseen.recipient_id), TransferStatus::Failed);
     assert_eq!(status(&quote.quote_id), TransferStatus::WaitingCounterparty);
+}
+
+#[test]
+fn transfer_is_only_found_for_its_own_invoice() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let wallet = w.sponsor.wallet();
+    let [ours, other] = [1, 2].map(|amount| {
+        let invoice = wallet.invoice(&w.asset_id, amount, now() + 7_200);
+        invoice.unwrap()
+    });
+    let find = |idx| {
+        let found = wallet.transfer(&w.asset_id, &ours.recipient_id, idx);
+        found.unwrap().map(|t| t.recipient_id.unwrap())
+    };
+    let id = ours.recipient_id.clone();
+    assert_eq!(find(ours.batch_transfer_idx), Some(id));
+    assert_eq!(find(other.batch_transfer_idx), None);
+    assert_eq!(find(i32::MAX), None);
 }
 
 #[test]
@@ -2527,8 +2553,7 @@ fn parent_confirmed_before_its_release_to_us_settles() {
     // we accept first, so the parent is released to the recipient before us
     wait_for("payment accepted", || {
         assert!(w.sponsor.tick().unwrap().is_empty());
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
-        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+        transfer(w.sponsor.wallet(), &quote.quote_id).status == TransferStatus::WaitingBroadcast
     });
     let mut parent = None;
     wait_for("parent released", || {
