@@ -17,6 +17,7 @@ pub mod pricing;
 pub mod rpc;
 pub mod service;
 pub mod sponsor;
+pub mod store;
 pub mod validator;
 
 pub use error::Error;
@@ -25,3 +26,4 @@ pub use sponsor::{
     MAX_RETENTION_GRACE_SECS, MIN_RETENTION_GRACE_SECS, Quote, QuoteRequest, Report,
     SUBMIT_WINDOW_SECS, Sponsor, Topup, TopupRequest, TransferState, coin_value,
 };
+pub use store::Store;

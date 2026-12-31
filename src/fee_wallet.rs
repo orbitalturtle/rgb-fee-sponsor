@@ -108,11 +108,21 @@ impl FeeWallet {
     }
 
     /// The transfer of `asset_id` paying the invoice `recipient_id`: filtering by the asset proves
-    /// it is of the quoted asset.
-    pub fn transfer(&self, asset_id: &str, recipient_id: &str) -> Result<Option<Transfer>, Error> {
-        Ok(self
-            .wallet
-            .list_transfers(AssetFilter::Id(asset_id.to_string()), TransferScope::All)?
+    /// it is of the quoted asset. Found by its `batch_transfer_idx`, since reading all the wallet's
+    /// transfers gets slow as they add up.
+    pub fn transfer(
+        &self,
+        asset_id: &str,
+        recipient_id: &str,
+        batch_transfer_idx: i32,
+    ) -> Result<Option<Transfer>, Error> {
+        let asset = AssetFilter::Id(asset_id.to_string());
+        let scope = TransferScope::BatchTransfer(batch_transfer_idx);
+        let transfers = match self.wallet.list_transfers(asset, scope) {
+            Err(rgb_lib::Error::BatchTransferNotFound { .. }) => return Ok(None),
+            transfers => transfers?,
+        };
+        Ok(transfers
             .into_iter()
             .find(|t| t.recipient_id.as_deref() == Some(recipient_id)))
     }
@@ -256,6 +266,11 @@ pub fn received(transfer: &Transfer) -> Received {
 
 pub fn is_failed(transfer: &Transfer) -> bool {
     transfer.status == TransferStatus::Failed
+}
+
+/// Whether a payment has arrived, even one we refused: rgb-lib marks the proxy it came through.
+pub fn has_payment(transfer: &Transfer) -> bool {
+    transfer.transport_endpoints.iter().any(|e| e.used)
 }
 
 /// Whether we have accepted the payment, and the transfer hasn't failed.

@@ -96,22 +96,23 @@ impl BitcoindRpc {
     /// more.
     pub fn double_spent_input(&self, tx: &Transaction) -> Result<Option<usize>, Error> {
         for (i, input) in tx.input.iter().enumerate() {
-            let outpoint = &input.previous_output;
-            let unspent = self.call(
-                "gettxout",
-                json!([outpoint.txid.to_string(), outpoint.vout, false]),
-            )?;
-            if !unspent.is_null() {
-                continue;
-            }
-            // either spent or not confirmed yet. If it is spent, by `tx` itself?
-            let created = self.tx_confirmations(&outpoint.txid)?;
-            if created.is_some_and(|c| c > 0) {
+            // by `tx` itself?
+            if self.is_spent_in_chain(&input.previous_output)? {
                 let confirmed = self.tx_confirmations(&tx.compute_txid())?;
                 return Ok(confirmed.is_none_or(|c| c == 0).then_some(i));
             }
         }
         Ok(None)
+    }
+
+    /// Whether a TX in a block spends `outpoint`.
+    pub fn is_spent_in_chain(&self, outpoint: &OutPoint) -> Result<bool, Error> {
+        if self.get_tx_out_in_chain(outpoint)?.is_some() {
+            return Ok(false);
+        }
+        // either spent or not confirmed (any more)
+        let created = self.tx_confirmations(&outpoint.txid)?;
+        Ok(created.is_some_and(|c| c > 0))
     }
 
     /// Submit a parent and its child as one package.

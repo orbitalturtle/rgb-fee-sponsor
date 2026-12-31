@@ -9,7 +9,7 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, api,
+    Quote, SUBMIT_WINDOW_SECS, Service, Sponsor, Store, api,
     client::{estimate_parent_vsize, sponsor_recipient},
     fee_wallet::FeeWallet,
     pool::{Pool, Target},
@@ -138,7 +138,9 @@ fn sponsor(dir: &TempDir, asset_id: &str, contract: &str) -> Sponsor {
         wallet,
         pool,
         bitcoind(""),
+        Store::in_memory().unwrap(),
     )
+    .unwrap()
 }
 
 fn call(method: &str, params: Value) -> Value {

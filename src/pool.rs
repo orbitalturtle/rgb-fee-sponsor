@@ -15,7 +15,7 @@ use rgb_lib::bitcoin::{
     transaction::Version,
 };
 
-use crate::{Error, rpc::BitcoindRpc};
+use crate::{Error, rpc::BitcoindRpc, store::Store};
 
 /// Upper bounds on the parts of a P2WPKH TX, in vbytes.
 const TX_VSIZE: u64 = 12;
@@ -104,6 +104,14 @@ impl Pool {
             reserved: HashSet::new(),
             fan_out: None,
         }
+    }
+
+    /// Go on after a restart: `coins` are in use by children, and `fan_out` waits for a block.
+    pub(crate) fn restore(&mut self, coins: impl Iterator<Item = Coin>, fan_out: Option<FanOut>) {
+        self.reserved.extend(coins.map(|c| c.outpoint));
+        let inputs = fan_out.iter().flat_map(|f| &f.inputs);
+        self.reserved.extend(inputs.map(|c| c.outpoint));
+        self.fan_out = fan_out;
     }
 
     /// The witness of input `index` of `tx`, which spends `coin`.
@@ -267,8 +275,14 @@ impl Pool {
     pub fn refill(
         &mut self,
         bitcoind_rpc: &BitcoindRpc,
+        store: &mut Store,
         fee_rate: u64,
     ) -> Result<Option<Txid>, Error> {
+        // after a restart we know no coins yet, and those the fan-out left alone are free. Its own
+        // inputs are listed until it confirms, so this happens once
+        if self.fan_out.is_some() && self.known.is_empty() && self.can_list() {
+            self.list(bitcoind_rpc)?;
+        }
         if let Some(last) = &self.fan_out {
             // the version the node has: at most one, since they replace each other
             let mut live = None;
@@ -279,12 +293,15 @@ impl Pool {
             }
             match live {
                 Some((paid, 0)) if fee_rate > paid => {
-                    return self.raise_fan_out(bitcoind_rpc, fee_rate);
+                    return self.raise_fan_out(bitcoind_rpc, store, fee_rate);
                 }
                 Some((_, 0)) => return Ok(None),
-                Some(_) => self.fan_out = None,
+                Some(_) => {
+                    store.save_split(None)?;
+                    self.fan_out = None;
+                }
                 // the node refused or dropped it: its inputs are free again
-                None => self.free_fan_out(),
+                None => self.free_fan_out(store)?,
             }
         }
         self.list(bitcoind_rpc)?;
@@ -298,13 +315,14 @@ impl Pool {
             coins,
             versions: vec![Split { txid, fee_rate }],
         };
+        store.save_split(Some(&fan_out))?;
         self.reserved
             .extend(fan_out.inputs.iter().map(|c| c.outpoint));
         self.fan_out = Some(fan_out);
         if let Err(e) = bitcoind_rpc.send_raw_transaction(&tx) {
             // if we can't tell whether the node took it, the next refill finds out
             if let Ok(None) = bitcoind_rpc.tx_confirmations(&txid) {
-                self.free_fan_out();
+                self.free_fan_out(store)?;
             }
             return Err(e);
         }
@@ -312,10 +330,12 @@ impl Pool {
     }
 
     /// Forget a fan-out that the node doesn't have: its inputs are free again.
-    fn free_fan_out(&mut self) {
+    fn free_fan_out(&mut self, store: &mut Store) -> Result<(), Error> {
+        store.save_split(None)?;
         for coin in self.fan_out.take().into_iter().flat_map(|f| f.inputs) {
             self.reserved.remove(&coin.outpoint);
         }
+        Ok(())
     }
 
     /// The fan-out that brings the `free` coins up to the target, if it's needed and possible: what
@@ -343,6 +363,7 @@ impl Pool {
     fn raise_fan_out(
         &mut self,
         bitcoind_rpc: &BitcoindRpc,
+        store: &mut Store,
         fee_rate: u64,
     ) -> Result<Option<Txid>, Error> {
         let mut last = self.fan_out.clone().expect("waiting");
@@ -353,6 +374,7 @@ impl Pool {
         let txid = tx.compute_txid();
         if !last.versions.iter().any(|v| v.txid == txid) {
             last.versions.push(Split { txid, fee_rate });
+            store.save_split(Some(&last))?;
             self.fan_out = Some(last);
         }
         // on an error, e.g. because it doesn't pay enough more, the next refill tries again

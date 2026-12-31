@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     str::FromStr,
     sync::{
@@ -19,10 +19,11 @@ use std::{
 };
 
 use rgb_fee_sponsor::{
-    Error, Quote, QuoteRequest, SUBMIT_WINDOW_SECS, Service, Sponsor, TopupRequest, TransferState,
-    api,
+    Error, Quote, QuoteRequest, SUBMIT_WINDOW_SECS, Service, Sponsor, Store, TopupRequest,
+    TransferState, api,
     child::build_child,
     client::{estimate_parent_vsize, sponsor_recipient},
+    coin_value,
     fee_wallet::FeeWallet,
     pool::{Coin, Pool, Target},
     pow::Proof,
@@ -40,11 +41,12 @@ use rgb_lib::{
     keys::{Keys, WitnessVersion, generate_keys},
     wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, ReceiveData,
-        Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, TransferScope, Wallet,
-        WalletData, WitnessData,
+        Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, Transfer, TransferScope,
+        Wallet, WalletData, WitnessData,
     },
 };
 use serde_json::{Value, json};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 
 const BITCOIND: &str = "http://127.0.0.1:28443";
@@ -149,6 +151,7 @@ fn open_wallet(dir: &TempDir, keys: &Keys) -> (Wallet, Online) {
 
 struct Party {
     dir: TempDir,
+    keys: Keys,
     wallet: Wallet,
     online: Online,
     /// the proxy it sends through
@@ -174,6 +177,7 @@ impl Party {
         mine(1);
         let mut party = Self {
             dir,
+            keys,
             wallet,
             online,
             proxy: PROXY.to_string(),
@@ -259,6 +263,17 @@ impl Party {
     }
 }
 
+/// The transfer that pays the invoice `recipient_id`.
+fn transfer(wallet: &FeeWallet, recipient_id: &str) -> Transfer {
+    wallet
+        .wallet()
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.recipient_id.as_deref() == Some(recipient_id))
+        .unwrap()
+}
+
 fn dry_run_vsize(p: &mut Party, asset_id: &str, recipients: Vec<Recipient>) -> u64 {
     estimate_parent_vsize(&Psbt::from_str(&p.send_begin(asset_id, recipients, true)).unwrap())
 }
@@ -281,25 +296,26 @@ struct World {
     bob_invoice: ReceiveData,
     sponsor: Sponsor,
     asset_id: String,
-    /// what starting the Fee Sponsor needs
+    /// what a restart of the Fee Sponsor needs
     start: Start,
 }
 
-/// The Fee Sponsor's files and settings.
+/// The Fee Sponsor's files, keys and settings.
 struct Start {
     dir: TempDir,
+    keys: Keys,
     contract: String,
     quote_ttl_secs: u64,
     submit_window_secs: u64,
 }
 
 impl Start {
+    fn database(&self) -> PathBuf {
+        self.dir.path().join("fee-sponsor.db")
+    }
+
     fn sponsor(&self, asset_id: &str, wallet: (Wallet, Online), node: BitcoindRpc) -> Sponsor {
-        let pool = Pool::from_seed(
-            self.dir.path().to_string_lossy().as_bytes(),
-            Network::Regtest,
-            TARGET,
-        );
+        let pool = Pool::from_seed(self.pool_seed().as_bytes(), Network::Regtest, TARGET);
         let mut sponsor = Sponsor::new(
             PRICING,
             self.quote_ttl_secs,
@@ -307,11 +323,34 @@ impl Start {
             FeeWallet::new(wallet.0, wallet.1, vec![PROXY.to_string()]),
             pool,
             node,
-        );
+            Store::open(&self.database()).unwrap(),
+        )
+        .unwrap();
         // onboarding an accepted asset: imports its contract once
         let wallet = sponsor.wallet();
         wallet.accept_asset(asset_id, &self.contract).unwrap();
         sponsor
+    }
+
+    fn pool_seed(&self) -> String {
+        self.dir.path().to_string_lossy().into_owned()
+    }
+
+    /// What the database says each transfer's child paid.
+    fn paid_sats(&self) -> Vec<Option<String>> {
+        self.sql("SELECT CAST(paid_sats AS TEXT) FROM quotes")
+    }
+
+    /// Run a statement on the database, next to the Fee Sponsor. Returns the first column.
+    fn sql(&self, statement: &'static str) -> Vec<Option<String>> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let options = SqliteConnectOptions::new().filename(self.database());
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            let rows = sqlx::query_scalar(statement).fetch_all(&mut db).await;
+            db.close().await.unwrap();
+            rows.unwrap()
+        })
     }
 }
 
@@ -364,6 +403,7 @@ fn world_with_times(
     let contract = sender.wallet.export_contract(asset_id.clone(), contracts);
     let start = Start {
         dir: fee_party.dir,
+        keys: fee_party.keys,
         contract: contract.unwrap(),
         quote_ttl_secs,
         submit_window_secs,
@@ -381,6 +421,15 @@ fn world_with_times(
 }
 
 impl World {
+    /// Stop the Fee Sponsor wherever it is and start it again, on `node`.
+    fn restart(mut self, node: BitcoindRpc) -> Self {
+        // the wallet's files are locked while it is in use
+        drop(self.sponsor);
+        let wallet = open_wallet(&self.start.dir, &self.start.keys);
+        self.sponsor = self.start.sponsor(&self.asset_id, wallet, node);
+        self
+    }
+
     /// Quote and send a sponsored transfer to Bob's first invoice.
     fn sponsored_send(&mut self) -> (Quote, Txid) {
         self.sponsored_send_topped_up(None)
@@ -464,6 +513,12 @@ impl World {
     }
 }
 
+/// The fee of a TX in the mempool.
+fn mempool_fee(txid: &Txid) -> Amount {
+    let entry = node().call("getmempoolentry", json!([txid.to_string()]));
+    Amount::from_btc(entry.unwrap()["fees"]["base"].as_f64().unwrap()).unwrap()
+}
+
 /// Run the Fee Sponsor and the recipient until the quote reaches a state `done` accepts.
 fn run_until(w: &mut World, quote: &Quote, done: impl Fn(&TransferState) -> bool) -> TransferState {
     wait_for("sponsor state", || {
@@ -472,6 +527,15 @@ fn run_until(w: &mut World, quote: &Quote, done: impl Fn(&TransferState) -> bool
         done(w.sponsor.status(&quote.quote_id).unwrap())
     });
     w.sponsor.status(&quote.quote_id).unwrap().clone()
+}
+
+fn assert_kept_over_a_restart(w: World, quote: &Quote, state: &str) -> World {
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.state, state);
+    let mut w = w.restart(node());
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(w.sponsor.report(&quote.quote_id).unwrap(), report);
+    w
 }
 
 /// A top-up of 3,000 sats to one of the sender's colored scripts, where rgb-lib finds it, and that
@@ -657,6 +721,7 @@ fn underpaid_send_is_nacked() {
     });
     assert_eq!(w.sender.balance(&w.asset_id), ISSUED);
     assert!(!in_mempool(&txid));
+    let mut w = assert_kept_over_a_restart(w, &quote, "nacked");
 
     // finished transfers are kept for a while
     let known = |w: &World| w.sponsor.report(&quote.quote_id).is_some();
@@ -708,6 +773,7 @@ fn transfer_that_another_recipient_refused_was_not_released() {
     let report = w.sponsor.report(&quote.quote_id).unwrap();
     assert!(!report.released);
     assert!(report.reason.unwrap().starts_with("another recipient"));
+    assert_kept_over_a_restart(w, &quote, "expired");
 }
 
 #[test]
@@ -729,6 +795,7 @@ fn larger_parent_than_quoted_is_not_paid() {
     };
     assert!(reason.contains("above the quoted"), "{reason}");
     assert!(!in_mempool(&txid));
+    assert_kept_over_a_restart(w, &quote, "unpaid");
 }
 
 #[test]
@@ -780,6 +847,7 @@ fn cancelled_quote_frees_its_slot() {
     let report = w.sponsor.report(id).unwrap();
     assert_eq!(report.state, "expired");
     assert_eq!(report.reason.as_deref(), Some("cancelled"));
+    let mut w = assert_kept_over_a_restart(w, &quotes[0], "expired");
     w.sponsor.quote(&w.asset_id, 300).unwrap();
     assert!(w.sponsor.quote(&w.asset_id, 300).is_err());
     assert!(matches!(
@@ -824,6 +892,12 @@ fn repeated_client_ref_gets_the_same_quote() {
         w.sponsor.repeated(&other),
         Err(Error::ClientRefMismatch)
     ));
+    // kept over a restart
+    let mut w = assert_kept_over_a_restart(w, &quote, "quoted");
+    assert_eq!(
+        w.sponsor.repeated(&request).unwrap().unwrap().quote_id,
+        quote.quote_id
+    );
     // a cancelled quote isn't given back
     w.sponsor.cancel(&quote.quote_id).unwrap();
     assert!(w.sponsor.repeated(&request).unwrap().is_none());
@@ -969,6 +1043,23 @@ fn stuck_quote_does_not_hold_up_others() {
 /// The node behind a connection that passes each request and reply to `change`, which returns the
 /// reply to give, if any.
 fn node_behind(change: impl Fn(&str, String) -> Option<String> + Send + 'static) -> BitcoindRpc {
+    node_answering(|_| None, change)
+}
+
+/// A node that takes packages and drops them at once.
+fn node_dropping_packages() -> BitcoindRpc {
+    let taken = r#"{"result":{"package_msg":"success"},"error":null}"#;
+    node_answering(
+        move |request| request.contains("submitpackage").then(|| taken.to_string()),
+        |_, reply| Some(reply),
+    )
+}
+
+/// Like `node_behind`, but the node never sees the requests that `answer` has a reply for.
+fn node_answering(
+    answer: impl Fn(&str) -> Option<String> + Send + 'static,
+    change: impl Fn(&str, String) -> Option<String> + Send + 'static,
+) -> BitcoindRpc {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
@@ -993,6 +1084,15 @@ fn node_behind(change: impl Fn(&str, String) -> Option<String> + Send + 'static)
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
+            if let Some(reply) = answer(std::str::from_utf8(&body).unwrap()) {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                continue;
+            }
             let reply = match ureq::post(BITCOIND)
                 .set("Authorization", &auth)
                 .send_bytes(&body)
@@ -1097,8 +1197,7 @@ fn refresh_failure_is_reported() {
     // we accept the payment, then wait for the parent: the recipient hasn't accepted yet
     wait_for("payment accepted", || {
         assert!(w.sponsor.tick().unwrap().is_empty());
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
-        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+        transfer(w.sponsor.wallet(), &quote.quote_id).status == TransferStatus::WaitingBroadcast
     });
 
     cut.store(true, Ordering::SeqCst);
@@ -1198,6 +1297,52 @@ fn package_is_not_submitted_too_late() {
     let report = w.sponsor.report(&quote.quote_id).unwrap();
     assert!(report.released);
     assert_eq!(report.reason.unwrap(), "not broadcast in time");
+    assert_kept_over_a_restart(w, &quote, "expired");
+}
+
+#[test]
+fn child_gets_a_coin_of_the_quoted_size_after_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    // too small for a child at the quoted fee rate, not at the one after the restart
+    let quoted = 10;
+    let (low, high) = (
+        coin_value(PRICING.fee_rate, vsize, None),
+        coin_value(quoted, vsize, None),
+    );
+    let small = Amount::from_sat((low.to_sat() + high.to_sat()) / 2);
+    let address = w.sponsor.pool().address().to_string();
+    send_btc(&address, 0.001);
+    send_btc(&address, small.to_btc());
+    mine(1);
+    w.sponsor.set_fee_rate(quoted);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+    let mut w = w.restart(node());
+    let txid = w.sender.send(
+        &w.asset_id,
+        vec![to_bob, sponsor_recipient(&quote).unwrap()],
+    );
+    // only the small coin is free
+    let above = small + Amount::ONE_SAT;
+    let large = w.sponsor.pool().take(&node(), above, above).unwrap();
+    assert!(large.value > high);
+    wait_for("out of funds", || {
+        w.bob.refresh();
+        let errors = w.sponsor.tick().unwrap();
+        matches!(errors.get(&quote.quote_id), Some(Error::NoFunds(_)))
+    });
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Quoted
+    );
+
+    w.sponsor.pool().release(&large);
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    assert_eq!(coin_of(&state, txid), large.outpoint);
 }
 
 #[test]
@@ -1304,17 +1449,17 @@ fn concurrent_transfers_each_get_a_coin() {
 fn stuck_pool_split_is_replaced() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world_with_empty_pool(node());
-    let pool = w.sponsor.pool();
+    let (pool, store) = (w.sponsor.pool(), &mut Store::in_memory().unwrap());
     send_btc(&pool.address().to_string(), 0.00033);
     mine(1);
-    let first = pool.refill(&node(), 2).unwrap().unwrap();
-    assert_eq!(pool.refill(&node(), 2).unwrap(), None);
+    let first = pool.refill(&node(), store, 2).unwrap().unwrap();
+    assert_eq!(pool.refill(&node(), store, 2).unwrap(), None);
     // the higher fee leaves enough for 2 coins instead of 3
-    let raised = pool.refill(&node(), 20).unwrap().unwrap();
+    let raised = pool.refill(&node(), store, 20).unwrap().unwrap();
     assert!(in_mempool(&raised) && !in_mempool(&first));
-    assert_eq!(pool.refill(&node(), 20).unwrap(), None);
+    assert_eq!(pool.refill(&node(), store, 20).unwrap(), None);
     mine(1);
-    assert_eq!(pool.refill(&node(), 20).unwrap(), None);
+    assert_eq!(pool.refill(&node(), store, 20).unwrap(), None);
     let coins = w.drain_pool();
     let whole = coins.iter().filter(|c| c.value == TARGET.coin_value);
     assert_eq!(whole.count(), 2);
@@ -1324,11 +1469,11 @@ fn stuck_pool_split_is_replaced() {
 fn refused_pool_split_holds_no_coin() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world_with_empty_pool(node());
-    let pool = w.sponsor.pool();
+    let (pool, store) = (w.sponsor.pool(), &mut Store::in_memory().unwrap());
     send_btc(&pool.address().to_string(), 0.001);
     mine(1);
     // below what nodes relay
-    assert!(pool.refill(&node(), 0).is_err());
+    assert!(pool.refill(&node(), store, 0).is_err());
     assert_eq!(w.drain_pool().len(), 1);
 }
 
@@ -1336,17 +1481,17 @@ fn refused_pool_split_holds_no_coin() {
 fn refused_raise_of_a_pool_split_is_tried_again() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world_with_empty_pool(node());
-    let pool = w.sponsor.pool();
+    let (pool, store) = (w.sponsor.pool(), &mut Store::in_memory().unwrap());
     // just enough for 4 coins at 20 sat/vB
     send_btc(&pool.address().to_string(), 0.00044720);
     mine(1);
-    let first = pool.refill(&node(), 20).unwrap().unwrap();
+    let first = pool.refill(&node(), store, 20).unwrap().unwrap();
     // with 3 coins the TX is smaller, so at 21 sat/vB it pays less in total: nodes refuse it
     for _ in 0..2 {
-        assert!(pool.refill(&node(), 21).is_err());
+        assert!(pool.refill(&node(), store, 21).is_err());
         assert!(in_mempool(&first));
     }
-    assert!(pool.refill(&node(), 30).unwrap().is_some());
+    assert!(pool.refill(&node(), store, 30).unwrap().is_some());
     assert!(!in_mempool(&first));
 }
 
@@ -1439,22 +1584,346 @@ fn lost_raise_reply_is_recovered() {
     assert_eq!(submissions.load(Ordering::SeqCst), 2);
 }
 
+/// Whether a pass fails because of the database.
+fn fails_to_save(w: &mut World, quote: &Quote) -> bool {
+    w.bob.refresh();
+    let errors = w.sponsor.tick().unwrap();
+    matches!(errors.get(&quote.quote_id), Some(Error::Store(_)))
+}
+
 #[test]
-fn invoice_without_a_quote_is_withdrawn() {
+fn transfer_survives_a_restart_at_each_step() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let to_bob = blind_recipient(&w.bob_invoice, TO_BOB);
+    let vsize = dry_run_vsize(&mut w.sender, &w.asset_id, vec![to_bob.clone()]);
+    let quote = w.sponsor.quote(&w.asset_id, vsize).unwrap();
+
+    let mut w = w.restart(node());
+    let txid = w.sender.send(
+        &w.asset_id,
+        vec![to_bob, sponsor_recipient(&quote).unwrap()],
+    );
+    let state = |w: &World| w.sponsor.report(&quote.quote_id).unwrap().state;
+    // the recipient hasn't accepted yet
+    wait_for("acked", || {
+        w.sponsor.tick().unwrap();
+        state(&w) == "acked"
+    });
+
+    let mut w = w.restart(node());
+    assert_eq!(state(&w), "acked");
+    let submitted = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    let child = child_of(&submitted);
+
+    let mut w = w.restart(node());
+    assert_eq!(*w.sponsor.status(&quote.quote_id).unwrap(), submitted);
+    let paid = mempool_fee(&child);
+    mine(1);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Confirmed { .. })
+    });
+
+    let mut w = w.restart(node());
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!((report.txid, report.child_txid), (Some(txid), Some(child)));
+
+    // finished transfers can still be looked up
+    let mut w = w.restart(node());
+    assert_eq!(w.sponsor.report(&quote.quote_id).unwrap(), report);
+    // and stay in the database for good, with what they brought in and cost
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.report(&quote.quote_id).is_none());
+    let earned = w.start.sql("SELECT received_amount FROM quotes");
+    assert_eq!(earned, [Some(quote.fee_amount.to_string())]);
+    assert_eq!(w.start.paid_sats(), [Some(paid.to_sat().to_string())]);
+}
+
+#[test]
+fn package_survives_a_lost_reply_and_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let (sponsor_node, lost) = node_losing_a_reply();
+    let mut w = world_on(sponsor_node);
+    let (quote, txid) = w.sponsored_send();
+    wait_for("package sent", || {
+        w.bob.refresh();
+        w.sponsor.tick().unwrap();
+        lost.load(Ordering::SeqCst)
+    });
+    // we never heard whether the node took it
+    assert_eq!(
+        *w.sponsor.status(&quote.quote_id).unwrap(),
+        TransferState::Quoted
+    );
+    assert!(in_mempool(&txid));
+
+    let mut w = w.restart(node());
+    // its coin, one of 3, goes to nobody else, even before the first pass
+    let free = w.drain_pool();
+    assert_eq!(free.len(), 2);
+    for coin in &free {
+        w.sponsor.pool().release(coin);
+    }
+
+    let submitted = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    let child = child_of(&submitted);
+    assert!(in_mempool(&child));
+    let mempool = node().call("getrawmempool", json!([])).unwrap();
+    assert_eq!(mempool.as_array().unwrap().len(), 2);
+    mine(1);
+    let confirmed = run_until(&mut w, &quote, |s| {
+        !matches!(s, TransferState::Submitted { .. })
+    });
+    let paid_by = match confirmed {
+        TransferState::Confirmed { child_txid, .. } | TransferState::Settled { child_txid, .. } => {
+            child_txid
+        }
+        state => panic!("{state:?}"),
+    };
+    assert_eq!(paid_by, Some(child));
+}
+
+#[test]
+fn raised_fee_survives_a_lost_reply_and_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    // the reply to the second submission is lost
+    let submissions = AtomicUsize::new(0);
+    let mut w = world_on(node_behind(move |request, reply| {
+        let lose =
+            request.contains("submitpackage") && submissions.fetch_add(1, Ordering::SeqCst) == 1;
+        (!lose).then_some(reply)
+    }));
+    let (quote, _) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+    let first = child_of(&state);
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().contains_key(&quote.quote_id));
+    assert!(!in_mempool(&first));
+
+    // the market is back at 2 sat/vB, but the raise counts
+    let mut w = w.restart(node());
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(raised != first && in_mempool(&raised));
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.fee_rate, Some(10));
+
+    // and can be raised again
+    w.sponsor.set_fee_rate(20);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let last = child_of(w.sponsor.status(&quote.quote_id).unwrap());
+    assert!(in_mempool(&last) && !in_mempool(&raised));
+    mine(1);
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Settled { .. })
+    });
+}
+
+#[test]
+fn pool_split_survives_a_lost_reply_and_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node_behind(|request, reply| {
+        // nor can we ask whether it took the TX
+        let lose = ["sendrawtransaction", "getrawtransaction"];
+        (!lose.iter().any(|m| request.contains(m))).then_some(reply)
+    }));
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+    assert!(w.sponsor.refill_pool().is_err());
+    let mempool = || node().call("getrawmempool", json!([])).unwrap();
+    let split = mempool();
+    assert_eq!(split.as_array().unwrap().len(), 1);
+
+    let mut w = w.restart(node());
+    assert!(w.sponsor.pool().is_splitting());
+    assert!(w.drain_pool().is_empty());
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+    assert_eq!(mempool(), split);
+    w.sponsor.set_fee_rate(5);
+    let raised = w.sponsor.refill_pool().unwrap().unwrap();
+    assert_eq!(mempool(), json!([raised.to_string()]));
+
+    // the first version can't confirm any more, the second one does
+    let mut w = w.restart(node());
+    mine(1);
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+    assert!(!w.sponsor.pool().is_splitting());
+    let coins = w.drain_pool();
+    let whole = coins.iter().filter(|c| c.value == TARGET.coin_value);
+    assert_eq!(whole.count(), TARGET.coins);
+    assert!(w.start.sql("SELECT txid FROM splits").is_empty());
+}
+
+#[test]
+fn coins_a_split_leaves_alone_are_free_after_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let target = Target { coins: 6, ..TARGET };
+    let mut w = world_with_empty_pool(node());
+    let seed = w.start.pool_seed();
+    *w.sponsor.pool() = Pool::from_seed(seed.as_bytes(), Network::Regtest, target);
+    let address = w.sponsor.pool().address().to_string();
+    send_btc(&address, 0.001);
+    send_btc(&address, TARGET.coin_value.to_btc());
+    mine(1);
+    assert!(w.sponsor.refill_pool().unwrap().is_some());
+    w.sponsor.check_ready(300, None).unwrap();
+
+    let mut w = w.restart(node());
+    assert!(w.sponsor.pool().is_splitting());
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+    w.sponsor.check_ready(300, None).unwrap();
+    // and only that one
+    let free = w.drain_pool();
+    assert_eq!(free.len(), 1);
+    assert_eq!(free[0].value, TARGET.coin_value);
+}
+
+#[test]
+fn transfers_are_known_right_after_a_restart() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let request = QuoteRequest {
+        asset_id: w.asset_id.clone(),
+        vsize: 300,
+        topup: None,
+        client_ref: Some("5f0c2e9a41d87b36c0e4a9f1d2b7c683".to_string()),
+    };
+    let quote = w.sponsor.quote_request(&request).unwrap();
+    // the first pass waits for a slow look at the pool's coins
+    let w = w.restart(node_behind(|request, reply| {
+        if request.contains("scantxoutset") {
+            sleep(Duration::from_secs(5));
+        }
+        Some(reply)
+    }));
+    let (service, thread) = Service::start(w.sponsor, Config::default());
+    let report = service.report(&quote.quote_id).unwrap();
+    assert_eq!(report.state, "quoted");
+    assert!(service.notify(&quote.quote_id));
+    // a repeat needs no new proof of work
+    let stale = Proof {
+        timestamp: 0,
+        nonce: "x".to_string(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let repeated = rt.block_on(service.quote(request, stale)).unwrap();
+    assert_eq!(repeated.quote_id, quote.quote_id);
+    service.stop();
+    drop(thread.join().unwrap());
+}
+
+#[test]
+fn quote_withdrawn_just_before_we_stopped_was_not_nacked() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let quotes: Vec<Quote> = (0..2)
+        .map(|_| w.sponsor.quote(&w.asset_id, 300).unwrap())
+        .collect();
+    // as if we had stopped while cancelling them
+    for quote in &quotes {
+        let wallet = w.sponsor.wallet();
+        let transfer = transfer(wallet, &quote.quote_id);
+        wallet.withdraw(&transfer).unwrap();
+    }
+    let mut w = w.restart(node());
+    // the wallet may cancel again, before we notice or after
+    w.sponsor.cancel(&quotes[0].quote_id).unwrap();
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    for quote in &quotes {
+        let report = w.sponsor.report(&quote.quote_id).unwrap();
+        assert_eq!(report.state, "expired");
+        assert_eq!(report.reason.as_deref(), Some("cancelled"));
+        w.sponsor.cancel(&quote.quote_id).unwrap();
+    }
+}
+
+#[test]
+fn nothing_is_sent_that_could_not_be_saved() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_with_empty_pool(node());
+    let mempool = || node().call("getrawmempool", json!([])).unwrap();
+    send_btc(&w.sponsor.pool().address().to_string(), 0.001);
+    mine(1);
+
+    w.start.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON splits BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    assert!(matches!(w.sponsor.refill_pool(), Err(Error::Store(_))));
+    assert_eq!(mempool(), json!([]));
+    w.start.sql("DROP TRIGGER full");
+    assert!(w.sponsor.refill_pool().unwrap().is_some());
+    mine(1);
+    assert_eq!(w.sponsor.refill_pool().unwrap(), None);
+
+    // an unsaved quote leaves no invoice behind
+    w.start.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON quotes BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    for _ in 0..30 {
+        let quote = w.sponsor.quote(&w.asset_id, 300);
+        assert!(matches!(quote, Err(Error::Store(_))), "{quote:?}");
+    }
+    w.start.sql("DROP TRIGGER full");
+
+    w.start.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON children BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    let (quote, txid) = w.sponsored_send();
+    wait_for("package not saved", || fails_to_save(&mut w, &quote));
+    assert!(fails_to_save(&mut w, &quote));
+    assert!(!in_mempool(&txid));
+    w.start.sql("DROP TRIGGER full");
+    let submitted = run_until(&mut w, &quote, |s| *s != TransferState::Quoted);
+
+    // nor is a raise
+    w.start.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON children BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    w.sponsor.set_fee_rate(10);
+    for _ in 0..2 {
+        assert!(fails_to_save(&mut w, &quote));
+        assert!(in_mempool(&child_of(&submitted)));
+    }
+    w.start.sql("DROP TRIGGER full");
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert!(!in_mempool(&child_of(&submitted)));
+}
+
+#[test]
+fn invoice_without_a_quote_is_withdrawn_at_the_start() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
     let quote = w.sponsor.quote(&w.asset_id, 300).unwrap();
-    // an invoice the sponsor has no quote for
+    // as if we had stopped before saving the quote
     let wallet = w.sponsor.wallet();
     let unseen = wallet.invoice(&w.asset_id, 1, now() + 7_200).unwrap();
 
-    assert_eq!(w.sponsor.withdraw_unknown_invoices().unwrap(), 1);
-    let mut status = |id: &str| {
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, id);
-        transfer.unwrap().unwrap().status
-    };
+    let mut w = w.restart(node());
+    let mut status = |id: &str| transfer(w.sponsor.wallet(), id).status;
     assert_eq!(status(&unseen.recipient_id), TransferStatus::Failed);
     assert_eq!(status(&quote.quote_id), TransferStatus::WaitingCounterparty);
+}
+
+#[test]
+fn transfer_is_only_found_for_its_own_invoice() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let wallet = w.sponsor.wallet();
+    let [ours, other] = [1, 2].map(|amount| {
+        let invoice = wallet.invoice(&w.asset_id, amount, now() + 7_200);
+        invoice.unwrap()
+    });
+    let find = |idx| {
+        let found = wallet.transfer(&w.asset_id, &ours.recipient_id, idx);
+        found.unwrap().map(|t| t.recipient_id.unwrap())
+    };
+    let id = ours.recipient_id.clone();
+    assert_eq!(find(ours.batch_transfer_idx), Some(id));
+    assert_eq!(find(other.batch_transfer_idx), None);
+    assert_eq!(find(i32::MAX), None);
 }
 
 #[test]
@@ -1525,12 +1994,155 @@ fn dropped_package_expires_once_too_late() {
     w.sponsor.forget_finished(0);
     assert!(w.sponsor.status(&quote.quote_id).is_ok());
 
+    // also after a restart, on a node that has the package
+    let mut w = assert_kept_over_a_restart(w, &quote, "expired");
+    assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_ok());
+
     // and here does: its coin is spent, and the transfer forgotten
-    dropped.store(false, Ordering::SeqCst);
+    let fee = mempool_fee(&child_of(&state));
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(w.start.paid_sats(), [Some(fee.to_sat().to_string())]);
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_err());
+}
+
+/// Restart past the deadline of the only quote, by `secs`.
+fn restart_past_the_deadline(w: World, secs: u64, node: BitcoindRpc) -> World {
+    w.start.sql(match secs {
+        1_800 => "UPDATE quotes SET submit_by = unixepoch() - 1800",
+        7_200 => "UPDATE quotes SET submit_by = unixepoch() - 7200",
+        _ => unreachable!(),
+    });
+    w.restart(node)
+}
+
+fn mempool() -> Vec<Txid> {
+    let txids = node().call("getrawmempool", json!([])).unwrap();
+    serde_json::from_value(txids).unwrap()
+}
+
+#[test]
+fn coin_of_an_expired_package_is_reclaimed() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_on(node_dropping_packages());
+    let (quote, _) = w.sponsored_send();
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let coin = w.start.sql("SELECT coin FROM quotes")[0].clone().unwrap();
+    let coin = OutPoint::from_str(&coin).unwrap();
+    let is_free = |w: &mut World| {
+        let free = w.drain_pool();
+        free.iter().for_each(|c| w.sponsor.pool().release(c));
+        free.iter().any(|c| c.outpoint == coin)
+    };
+
+    // the others may still get the transfer through
+    let mut w = restart_past_the_deadline(w, 1_800, node());
+    for _ in 0..2 {
+        assert!(w.sponsor.tick().unwrap().is_empty());
+    }
+    let state = |w: &World| w.sponsor.status(&quote.quote_id).unwrap().clone();
+    assert_eq!(state(&w), TransferState::Expired);
+    assert!(mempool().is_empty() && !is_free(&mut w));
+
+    let mut w = restart_past_the_deadline(w, 7_200, node());
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let first = mempool();
+    assert_eq!(first.len(), 1);
+    let tx = get_tx(&first[0]);
+    assert_eq!(tx.input.len(), 1);
+    assert_eq!(tx.input[0].previous_output, coin);
+    let pool = w.sponsor.pool().address().script_pubkey();
+    assert!(tx.output.iter().all(|o| o.script_pubkey == pool));
+
+    // sent once, also after a restart
+    let mut w = w.restart(node());
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(mempool(), first);
+    // its fee follows the market up, not down
+    w.sponsor.set_fee_rate(10);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let raised = mempool();
+    assert!(raised.len() == 1 && raised != first);
+    w.sponsor.set_fee_rate(2);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(mempool(), raised);
+    assert!(!is_free(&mut w));
+    w.sponsor.forget_finished(0);
+    assert_eq!(state(&w), TransferState::Expired);
+
+    // back in the pool, less the fee
+    let value = get_tx(&raised[0]).output[0].value;
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(w.start.paid_sats(), [None]);
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_err());
+    w.sponsor.refill_pool().unwrap();
+    let free = w.drain_pool();
+    assert_eq!(free.len(), 3);
+    assert!(free.iter().any(|c| c.value == value));
+}
+
+#[test]
+fn coin_being_reclaimed_is_not_free_if_the_parent_is_double_spent() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_on(node_dropping_packages());
+    let (quote, conflict) = w.sponsored_send_with_conflict();
+    run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let mut w = restart_past_the_deadline(w, 7_200, node());
+    w.sponsor.refill_pool().unwrap();
+    for _ in 0..2 {
+        assert!(w.sponsor.tick().unwrap().is_empty());
+    }
+    let reclaim = mempool();
+    assert_eq!(reclaim.len(), 1);
+    assert_eq!(w.sponsor.free_coins().0, 2);
+
+    mine_tx(&conflict);
+    assert_eq!(mempool(), reclaim);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(w.sponsor.free_coins().0, 2);
+    w.sponsor.forget_finished(0);
+    assert!(w.sponsor.status(&quote.quote_id).is_ok());
     mine(1);
     assert!(w.sponsor.tick().unwrap().is_empty());
     w.sponsor.forget_finished(0);
     assert!(w.sponsor.status(&quote.quote_id).is_err());
+}
+
+#[test]
+fn coin_is_not_reclaimed_while_the_node_has_the_package() {
+    let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world();
+    let (quote, _) = w.sponsored_send();
+    let state = run_until(&mut w, &quote, |s| {
+        matches!(s, TransferState::Submitted { .. })
+    });
+    let fee = mempool_fee(&child_of(&state));
+    // expired on a node that doesn't know any TX, and then the package is back
+    let forgetful = node_behind(|request, reply| {
+        let unknown = r#"{"result":null,"error":{"code":-5,"message":"gone"}}"#;
+        Some(match request.contains("getrawtransaction") {
+            true => unknown.to_string(),
+            false => reply,
+        })
+    });
+    let mut w = restart_past_the_deadline(w, 7_200, forgetful);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let mut w = assert_kept_over_a_restart(w, &quote, "expired");
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(mempool().len(), 2);
+    assert!(in_mempool(&child_of(&state)));
+    mine(1);
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    assert_eq!(w.start.paid_sats(), [Some(fee.to_sat().to_string())]);
 }
 
 #[test]
@@ -1663,18 +2275,30 @@ fn reorg_past_the_deadline_expires_a_confirmed_transfer() {
         sleep(Duration::from_secs(1));
     }
 
+    assert!(w.start.paid_sats()[0].is_some());
+
     invalidate_tip();
     dropped.store(true, Ordering::SeqCst);
+    // saved in one go
+    w.start.sql(
+        "CREATE TRIGGER halfway BEFORE UPDATE ON quotes
+         WHEN NEW.progress = 'dropped' AND NEW.state != 'expired'
+         BEGIN SELECT RAISE(ABORT, 'halfway'); END",
+    );
     let state = run_until(&mut w, &quote, |s| {
         !matches!(s, TransferState::Confirmed { .. })
     });
     assert_eq!(state, TransferState::Expired);
+    // our child is out of the chain again
+    assert_eq!(w.start.paid_sats(), [None]);
     let report = w.sponsor.report(&quote.quote_id).unwrap();
     assert_eq!(
         report.reason.as_deref(),
         Some("dropped, and too late to submit again")
     );
     // our package may still confirm on the other branch
+    assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
+    let mut w = assert_kept_over_a_restart(w, &quote, "expired");
     assert!(!w.drain_pool().iter().any(|c| c.outpoint == coin));
 }
 
@@ -1774,6 +2398,8 @@ fn child_tops_up_the_sender() {
     let child_txid = child_of(&state);
     let report = w.sponsor.report(&quote.quote_id).unwrap();
     assert_eq!(report.topup_txid, Some(child_txid));
+    // the top-up is kept over a restart
+    let mut w = assert_kept_over_a_restart(w, &quote, "submitted");
     let paid = TxOut {
         value: Amount::from_sat(3_000),
         script_pubkey: script,
@@ -1847,7 +2473,11 @@ fn topup_is_sent_on_its_own_if_somebody_else_pays() {
         script_pubkey: script,
     };
     assert!(get_tx(&topup_txid).output.contains(&paid));
-    // and only once
+    // and only once, even after a restart
+    assert!(w.sponsor.tick().unwrap().is_empty());
+    let report = w.sponsor.report(&quote.quote_id).unwrap();
+    assert_eq!(report.topup_txid, Some(topup_txid));
+    let mut w = assert_kept_over_a_restart(w, &quote, report.state);
     assert!(w.sponsor.tick().unwrap().is_empty());
     let report = w.sponsor.report(&quote.quote_id).unwrap();
     assert_eq!(report.topup_txid, Some(topup_txid));
@@ -1896,6 +2526,7 @@ fn parent_paid_by_somebody_else_settles() {
 
     assert!(w.sponsor.tick().unwrap().is_empty());
     assert_submitted_by_others(&w, &quote, txid);
+    let mut w = assert_kept_over_a_restart(w, &quote, "submitted");
     mine(1);
     let state = run_until(&mut w, &quote, |s| {
         matches!(s, TransferState::Settled { .. })
@@ -1922,8 +2553,7 @@ fn parent_confirmed_before_its_release_to_us_settles() {
     // we accept first, so the parent is released to the recipient before us
     wait_for("payment accepted", || {
         assert!(w.sponsor.tick().unwrap().is_empty());
-        let transfer = w.sponsor.wallet().transfer(&w.asset_id, &quote.quote_id);
-        transfer.unwrap().unwrap().status == TransferStatus::WaitingBroadcast
+        transfer(w.sponsor.wallet(), &quote.quote_id).status == TransferStatus::WaitingBroadcast
     });
     let mut parent = None;
     wait_for("parent released", || {
@@ -2501,7 +3131,7 @@ impl Drop for Program {
 }
 
 #[test]
-fn program_sponsors_a_transfer() {
+fn program_carries_on_after_it_is_killed() {
     let _chain = CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let mut sender = Party::funded();
     let asset = sender
@@ -2567,20 +3197,25 @@ fn program_sponsors_a_transfer() {
         accepting()
     });
 
-    let mut program = program.unwrap();
+    // killed while a payment is on its way, then started again
     let quote = api.quote(&asset_id, 300);
     let to_sponsor = sponsor_recipient(&quote).unwrap();
     let txid = sender.send(&asset_id, vec![to_sponsor]);
+    drop(program);
+    let (mut program, _) = start();
+    wait_for("serving", serving);
     let notify = || drop(api.call("transfer.notify", json!({"quote_id": quote.quote_id})));
     let submitted = api.wait_until(&quote, "submitted", notify);
     assert_eq!(submitted["txid"], txid.to_string());
     mine(1);
-    api.wait_until(&quote, "settled", || {});
 
     // stopped in an orderly way
     let pid = program.0.id().to_string();
     assert!(Command::new("kill").arg(pid).status().unwrap().success());
     assert!(program.0.wait().unwrap().success());
+    let (_program, _) = start();
+    wait_for("serving", serving);
+    api.wait_until(&quote, "settled", || {});
 
     let file = data.join("mnemonic");
     let mode = file.metadata().unwrap().permissions().mode();
@@ -2589,11 +3224,20 @@ fn program_sponsors_a_transfer() {
     let log = std::fs::read_to_string(at("log")).unwrap();
     assert!(!log.contains(mnemonic.trim()) && !log.contains("default_password"));
 
-    // lost keys aren't replaced by new ones
-    std::fs::remove_file(&file).unwrap();
-    let refused = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
-        .arg(at("settings.toml"))
-        .output();
-    assert!(!refused.unwrap().status.success());
-    assert!(!file.exists());
+    // lost keys aren't replaced by new ones, even if the database is lost too
+    drop(_program);
+    for lost in [&file, &data.join("fee-sponsor.db")] {
+        std::fs::remove_file(lost).unwrap();
+        let refused = Command::new(env!("CARGO_BIN_EXE_rgb-fee-sponsor"))
+            .arg(at("settings.toml"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut refused = Program(refused.unwrap());
+        wait_for("refused to start", || {
+            assert!(!file.exists());
+            let status = refused.0.try_wait().unwrap();
+            status.is_some_and(|s| !s.success())
+        });
+    }
 }
